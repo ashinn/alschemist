@@ -634,52 +634,66 @@
     (zeros domain storage)))
 
 ;; First generate a zero array capable of holding the result, add in
-;; the first array then apply the op on the remaining arrays.
-
-(define (unwrap-trivial-from-scalars x arrays)
-  (if (and (zero? (array-dimension x)) (not (any array? arrays)))
-      (array-ref x)
-      x))
+;; the first array then apply the op on the remaining arrays.  With
+;; only scalars there's no array to take a storage class from, so use
+;; plain Scheme arithmetic: building the result in an array with
+;; scalar-storage-class would round inexact reals to f32 and overflow
+;; on large exact integers.
 
 (define (array+ . arrays)
-  (let ((dest (list-of-arrays->broadcast-dest arrays)))
-    (for-each (lambda (array) (array+! dest array)) arrays)
-    (unwrap-trivial-from-scalars dest arrays)))
+  (if (any array? arrays)
+      (let ((dest (list-of-arrays->broadcast-dest arrays)))
+        (for-each (lambda (array) (array+! dest array)) arrays)
+        dest)
+      (apply + arrays)))
 (define (array- . arrays)
-  (let ((dest (list-of-arrays->broadcast-dest arrays)))
-    (cond
-     ((and (pair? arrays) (null? (cdr arrays)))
-      (array-! dest (car arrays)))
-     (else
-      (array+! dest (car arrays))
-      (for-each (lambda (array) (array-! dest array)) (cdr arrays))))
-    (unwrap-trivial-from-scalars dest arrays)))
+  (if (any array? arrays)
+      (let ((dest (list-of-arrays->broadcast-dest arrays)))
+        (cond
+         ((and (pair? arrays) (null? (cdr arrays)))
+          (array-! dest (car arrays)))
+         (else
+          (array+! dest (car arrays))
+          (for-each (lambda (array) (array-! dest array)) (cdr arrays))))
+        dest)
+      (apply - arrays)))
 (define (array* . arrays)
-  (let ((dest (list-of-arrays->broadcast-dest arrays)))
-    (array+! dest (car arrays))
-    (for-each (lambda (array) (array*! dest array)) (cdr arrays))
-    (unwrap-trivial-from-scalars dest arrays)))
+  (if (any array? arrays)
+      (let ((dest (list-of-arrays->broadcast-dest arrays)))
+        (array+! dest (car arrays))
+        (for-each (lambda (array) (array*! dest array)) (cdr arrays))
+        dest)
+      (apply * arrays)))
 (define (array/ . arrays)
-  (let ((dest (list-of-arrays->broadcast-dest arrays)))
-    (cond
-     ((and (pair? arrays) (null? (cdr arrays)))
-      (array+! dest 1.0)
-      (array/! dest (car arrays)))
-     (else
-      (array+! dest (car arrays))
-      (for-each (lambda (array) (array/! dest array)) (cdr arrays))))
-    (unwrap-trivial-from-scalars dest arrays)))
+  (if (any array? arrays)
+      (let ((dest (list-of-arrays->broadcast-dest arrays)))
+        (cond
+         ((and (pair? arrays) (null? (cdr arrays)))
+          (array+! dest 1.0)
+          (array/! dest (car arrays)))
+         (else
+          (array+! dest (car arrays))
+          (for-each (lambda (array) (array/! dest array)) (cdr arrays))))
+        dest)
+      ;; the reciprocal is inexact, as for arrays
+      (if (and (pair? arrays) (null? (cdr arrays)))
+          (/ 1.0 (car arrays))
+          (apply / arrays))))
 
 (define (array-min . arrays)
-  (let ((dest (list-of-arrays->broadcast-dest arrays)))
-    (array+! dest (car arrays))
-    (for-each (lambda (array) (array-min! dest array)) (cdr arrays))
-    (unwrap-trivial-from-scalars dest arrays)))
+  (if (any array? arrays)
+      (let ((dest (list-of-arrays->broadcast-dest arrays)))
+        (array+! dest (car arrays))
+        (for-each (lambda (array) (array-min! dest array)) (cdr arrays))
+        dest)
+      (apply min arrays)))
 (define (array-max . arrays)
-  (let ((dest (list-of-arrays->broadcast-dest arrays)))
-    (array+! dest (car arrays))
-    (for-each (lambda (array) (array-max! dest array)) (cdr arrays))
-    (unwrap-trivial-from-scalars dest arrays)))
+  (if (any array? arrays)
+      (let ((dest (list-of-arrays->broadcast-dest arrays)))
+        (array+! dest (car arrays))
+        (for-each (lambda (array) (array-max! dest array)) (cdr arrays))
+        dest)
+      (apply max arrays)))
 
 (define (array-rectify array)
   (array-max 0 array))
