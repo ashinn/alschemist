@@ -66,6 +66,18 @@
         (array+ (zeros domain (array-storage-class v))
                 v)))))))
 
+;; A dual's value is read by each of its consumers and again when
+;; backpropagating, so a lazy array (e.g. from array-map) would be
+;; recomputed on every read.  Copy it once into the widest storage of
+;; the arrays it was computed from.  Within a single operation lazy
+;; arrays still compose, and are only copied here at the end.
+(define (dual-materialize value . sources)
+  (if (and (array? value) (not (specialized-array? value)))
+      (array-copy value
+                  (widest-storage-class
+                   (filter specialized-array? (map dual-value sources))))
+      value))
+
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
 ;;> \section{Gradients}
@@ -183,7 +195,7 @@
                               (lambda (arg ...) (array-map name arg ...))
                               array-op)))
              (dual
-              (op-name (dual-value arg) ...)
+              (dual-materialize (op-name (dual-value arg) ...) arg ...)
               link
               (dual-op-label label arg ...)))))))))
 
@@ -233,7 +245,7 @@
 
 (define (dual-tanh a)
   (let* ((a (as-dual a))
-         (value (array-tanh (dual-value a))))
+         (value (dual-materialize (array-tanh (dual-value a)) a)))
     (dual
      value
      (lambda (self grads)

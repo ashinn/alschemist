@@ -77,15 +77,30 @@
                            (gradient loss deflated-weights))
                       (+ revs 1)))))))))
 
+;; Each update is computed elementwise as a single lazy array-map,
+;; then copied once into the weight's storage, so the weights and
+;; optimizer state keep the storage they started with (e.g. f32).
+;; Composing the arithmetic with array+ and the like would instead
+;; allocate at each step, and in generic storage when any of the
+;; arrays involved are lazy.
+(define (update-map like proc . args)
+  (let ((like (dual-value like))
+        (args (map dual-value args)))
+    (if (array? like)
+        (array-copy (apply array-map proc args)
+                    (if (specialized-array? like)
+                        (array-storage-class like)
+                        generic-storage-class))
+        (apply proc args))))
+
 (define (naked-i w) w)
 (define (naked-d w) w)
 (define (naked-u w g)
-  ;; It's OK to keep the duals here but faster to unwrap them.
-  ;;(.- w (.* (learning-rate) g))
-  (let ((res (.- (dual-value w) (.* (learning-rate) (dual-value g)))))
-    (dbg "update: " (dual-label w) " => " `(- ,w (* ,(learning-rate) ,g))
+  (let* ((rate (learning-rate))
+         (res (update-map w (lambda (w g) (- w (* rate g))) w g)))
+    (dbg "update: " (dual-label w) " => " `(- ,w (* ,rate ,g))
          " => " res)
-    (dual-with-label res (dual-label w))))
+    (dual-with-label (as-dual res) (dual-label w))))
 
 (define naked-gradient-descent
   (gradient-descent naked-i naked-d naked-u))
@@ -95,11 +110,13 @@
 (define (velocity-d w)
   (car w))
 (define (velocity-u w g)
-  (let ((v (.- (.* (velocity-retained) (dual-value (cadr w)))
-               (.* (learning-rate) (dual-value g)))))
-    (list (dual-with-label (as-dual (.+ (dual-value (car w)) v))
+  (let* ((mu (velocity-retained))
+         (rate (learning-rate))
+         (v (update-map (car w) (lambda (v g) (- (* mu v) (* rate g)))
+                        (cadr w) g)))
+    (list (dual-with-label (as-dual (update-map (car w) + (car w) v))
                            (dual-label (car w)))
-          (dual-value v))))
+          v)))
 
 (define velocity-gradient-descent
   (gradient-descent velocity-i velocity-d velocity-u))
@@ -108,19 +125,26 @@
   (array+ (array* (dual-value decay-rate) (dual-value average))
           (array* (array- 1. (dual-value decay-rate)) (dual-value x))))
 
+;; As smooth, the decaying average of x, elementwise in an update-map.
+(define (smooth-of decay)
+  (let ((keep (dual-value decay)))
+    (lambda (average x) (+ (* keep average) (* (- 1. keep) x)))))
+
 (define (rms-i w)
   (list w (if (array? (dual-value w)) (zeros (dual-value w)) 0.)))
 (define (rms-d w)
   (car w))
 (define (rms-u w g)
-  (let* ((r (smooth (gradient-decay-rate)
-                    (cadr w)
-                    (array-square (dual-value g))))
-         (a (array/ (learning-rate)
-                    (array+ (array-sqrt r) (gradient-stabilizer)))))
-    (list (dual-with-label (as-dual (array- (dual-value (car w))
-                                            (array* a (dual-value g))))
-                           (dual-label (car w)))
+  (let* ((rate (learning-rate))
+         (eps (gradient-stabilizer))
+         (smooth-r (smooth-of (gradient-decay-rate)))
+         (r (update-map (car w) (lambda (r g) (smooth-r r (* g g)))
+                        (cadr w) g)))
+    (list (dual-with-label
+           (as-dual (update-map (car w)
+                                (lambda (w g r) (- w (/ (* rate g) (+ (sqrt r) eps))))
+                                (car w) g r))
+           (dual-label (car w)))
           r)))
 
 (define rms-gradient-descent
@@ -132,15 +156,18 @@
 (define (adam-d w)
   (car w))
 (define (adam-u w g)
-  (let* ((r (smooth (gradient-decay-rate)
-                    (car (cddr w))
-                    (array-square (dual-value g))))
-         (a (array/ (learning-rate)
-                    (array+ (array-sqrt r) (gradient-stabilizer))))
-         (v (smooth (velocity-retained) (cadr w) g)))
-    (list (dual-with-label (as-dual (array- (dual-value (car w))
-                                            (array* a v)))
-                           (dual-label (car w)))
+  (let* ((rate (learning-rate))
+         (eps (gradient-stabilizer))
+         (smooth-r (smooth-of (gradient-decay-rate)))
+         (smooth-v (smooth-of (velocity-retained)))
+         (r (update-map (car w) (lambda (r g) (smooth-r r (* g g)))
+                        (car (cddr w)) g))
+         (v (update-map (car w) smooth-v (cadr w) g)))
+    (list (dual-with-label
+           (as-dual (update-map (car w)
+                                (lambda (w v r) (- w (/ (* rate v) (+ (sqrt r) eps))))
+                                (car w) v r))
+           (dual-label (car w)))
           v
           r)))
 

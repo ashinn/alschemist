@@ -126,42 +126,92 @@
         (cond ((eq? storage f32-storage-class) cblas-sdot)
               ((eq? storage f64-storage-class) cblas-ddot)
               (else #f)))
-      (define (specialized-array-mul! alpha a b beta c)
-        (let* ((M (interval-width (array-domain a) 0))
-               (N (interval-width (array-domain b) 1))
-               (K (interval-width (array-domain a) 1))
-               (lda (vector-ref (array-coeffs a) 1))
-               (ldb (vector-ref (array-coeffs b) 1))
-               (ldc (vector-ref (array-coeffs c) 1)))
-          (assert (= K (interval-upper-bound (array-domain b) 0)))
-          ((storage->gemm (array-storage-class a))
-           CblasRowMajor CblasNoTrans CblasNoTrans
-           M N K
-           alpha (array-body a) lda
-           (array-body b) ldb
-           beta (array-body c) ldc)
-          c))
+      ;; How gemm can read the 2-dimensional specialized array a in
+      ;; place: CblasNoTrans if its rows are contiguous, CblasTrans
+      ;; if its columns are (e.g. it's an array-transpose of an
+      ;; array with contiguous rows), or #f if neither.  The second
+      ;; value is the leading dimension.  Strides along an axis of
+      ;; width 1 are never used, so don't matter.
+      (define (gemm-layout a)
+        (let* ((domain (array-domain a))
+               (coeffs (array-coeffs a))
+               (rows (interval-width domain 0))
+               (cols (interval-width domain 1))
+               (c1 (vector-ref coeffs 1))
+               (c2 (vector-ref coeffs 2)))
+          (cond
+           ((not (and (zero? (interval-lower-bound domain 0))
+                      (zero? (interval-lower-bound domain 1))
+                      (zero? (vector-ref coeffs 0))))
+            (values #f 0))
+           ((and (or (= cols 1) (= c2 1)) (or (= rows 1) (>= c1 cols)))
+            (values CblasNoTrans (max 1 (if (= rows 1) cols c1))))
+           ((and (or (= rows 1) (= c1 1)) (or (= cols 1) (>= c2 rows)))
+            (values CblasTrans (max 1 (if (= cols 1) rows c2))))
+           (else
+            (values #f 0)))))
+      ;; Returns a, or a copy of it, in a form gemm can read with the
+      ;; given storage, and its gemm layout.  Lazy arrays and arrays
+      ;; with other storage or strides are copied once here, which
+      ;; is cheap compared to the multiplication.
+      (define (gemm-operand a storage)
+        (let ((a (if (and (specialized-array? a)
+                          (eq? storage (array-storage-class a)))
+                     a
+                     (array-copy (array-to-origin a) storage))))
+          (call-with-values (lambda () (gemm-layout a))
+            (lambda (trans ld)
+              (if trans
+                  (values a trans ld)
+                  (let ((a (array-copy (array-to-origin a) storage)))
+                    (call-with-values (lambda () (gemm-layout a))
+                      (lambda (trans ld) (values a trans ld)))))))))
+      ;; The storage to multiply a and b in with gemm, or #f to use the
+      ;; general multiplication.  Lazy arrays have no storage of
+      ;; their own, so take that of the other operand.
+      (define (gemm-storage a b)
+        (let ((ls (filter specialized-array? (list a b))))
+          (and (pair? ls)
+               (let ((storage (widest-storage-class ls)))
+                 (and (storage->gemm storage) storage)))))
+      ;; c must have gemm-layout CblasNoTrans, with leading dimension ldc.
+      (define (specialized-array-mul! alpha a b beta c ldc)
+        (let ((storage (array-storage-class c)))
+          (call-with-values (lambda () (gemm-operand a storage))
+            (lambda (a trans-a lda)
+              (call-with-values (lambda () (gemm-operand b storage))
+                (lambda (b trans-b ldb)
+                  (let ((M (interval-width (array-domain a) 0))
+                        (N (interval-width (array-domain b) 1))
+                        (K (interval-width (array-domain a) 1)))
+                    (assert (= K (interval-width (array-domain b) 0)))
+                    ((storage->gemm storage)
+                     CblasRowMajor trans-a trans-b
+                     M N K
+                     alpha (array-body a) lda
+                     (array-body b) ldb
+                     beta (array-body c) ldc)
+                    c)))))))
       (define (array-mul2 a b)
         (assert (and (array? a) (array? b)))
         (let ((a-dim (array-dimension a))
               (b-dim (array-dimension b)))
           (assert (= 2 a-dim b-dim)
                   "can only multiply 2 dimensional arrays" a-dim b-dim))
-        (if (and (specialized-array? a) (specialized-array? b)
-                 (eq? (array-storage-class a) (array-storage-class b))
-                 (storage->gemm (array-storage-class a))
-                 (zero? (vector-ref (array-coeffs a) 0))
-                 (= 1 (vector-ref (array-coeffs a) 2))
-                 (zero? (vector-ref (array-coeffs b) 0))
-                 (= 1 (vector-ref (array-coeffs b) 2)))
-            (let* ((M (interval-upper-bound (array-domain a) 0))
-                   (N (interval-upper-bound (array-domain b) 1))
-                   (storage (array-storage-class a))
-                   (res (make-specialized-array (make-interval (vector M N))
-                                                storage)))
-              (specialized-array-mul! (storage->unit storage) a b
-                                      (storage->zero storage) res))
-            (general-array-mul2 a b)))
+        (cond
+         ((gemm-storage a b)
+          => (lambda (storage)
+               (let ((res (make-specialized-array
+                           (make-interval
+                            (vector (interval-width (array-domain a) 0)
+                                    (interval-width (array-domain b) 1)))
+                           storage)))
+                 (specialized-array-mul! (storage->unit storage) a b
+                                         (storage->zero storage) res
+                                         (max 1 (interval-width
+                                                 (array-domain b) 1))))))
+         (else
+          (general-array-mul2 a b))))
       (define (array-mul! c a b . o)
         (let* ((storage (array-storage-class c))
                (alpha (if (pair? o)
@@ -170,17 +220,12 @@
                (beta (if (and (pair? o) (pair? (cdr o)))
                          (scalar->uvector (cadr o) storage)
                          (storage->zero storage))))
-          (if (and (specialized-array? a) (specialized-array? b)
-                   (eq? storage (array-storage-class a))
-                   (eq? storage (array-storage-class b))
-                   (storage->gemm storage)
-                   (zero? (vector-ref (array-coeffs a) 0))
-                   (= 1 (vector-ref (array-coeffs a) 2))
-                   (zero? (vector-ref (array-coeffs b) 0))
-                   (= 1 (vector-ref (array-coeffs b) 2)))
-              (specialized-array-mul! alpha a b beta c)
-              (general-array-mul! (uvector->scalar alpha) a b
-                                  (uvector->scalar beta) c))))
+          (call-with-values (lambda () (gemm-layout c))
+            (lambda (trans ldc)
+              (if (and (storage->gemm storage) (eqv? trans CblasNoTrans))
+                  (specialized-array-mul! alpha a b beta c ldc)
+                  (general-array-mul! (uvector->scalar alpha) a b
+                                      (uvector->scalar beta) c))))))
       (define (vectorizable-array? a)
         (and (specialized-array? a)
              (or (= 1 (array-dimension a))

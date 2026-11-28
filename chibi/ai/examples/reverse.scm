@@ -25,7 +25,7 @@
   (map (lambda (j) (if (= i j) 1. 0.)) (iota n)))
 
 (define (tensor ls)
-  (list*->array 2 ls generic-storage-class))
+  (list*->array 2 ls f32-storage-class))
 
 (define (sequences->xs seqs)
   (tensor
@@ -65,7 +65,7 @@
 
 (define reverse-init-weights
   (init-weights (block-ls reverse-network)
-                generic-storage-class
+                f32-storage-class
                 reverse-random-source))
 
 ;; With only 18 training sequences the network can memorize them
