@@ -1,6 +1,6 @@
 
 (define-library (chibi ai nn)
-  (import (scheme base) (scheme write) (chibi ast)
+  (import (scheme base) (scheme inexact) (scheme write) (chibi ast)
           (scheme list)
           (srfi 27)
           (srfi 231)
@@ -17,5 +17,7 @@
           learning-rate max-learning-iterations learning-batch-size
           loss-epsilon velocity-retained gradient-decay-rate
           array-normalize-columns
+          softmax attention-mask self-attention feed-forward
+          self-attention-block feed-forward-block transformer-block
           )
   (include "nn.scm"))

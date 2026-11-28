@@ -130,6 +130,64 @@
         (test-array (tensor '((0.)))
           (dual-value (((block-fn (dense-block 2 1)) (tensor '((1. 2.))))
                        weights))))
+      ;; transformers
+      (test-array (tensor '((.5 .5) (.7310586 .2689414) (.5 .5)))
+        (dual-value (softmax (tensor '((0. 0.) (1. 0.) (1000. 1000.))))))
+      (test-array (tensor '((0. -1e9 -1e9) (-1e9 0. -1e9) (-1e9 -1e9 0.)))
+        (attention-mask 3 1))
+      (test-array (tensor '((0. 0. -1e9 -1e9) (0. 0. -1e9 -1e9)
+                            (-1e9 -1e9 0. 0.) (-1e9 -1e9 0. 0.)))
+        (attention-mask 4 2))
+      (let ((xs (tensor '((1. 0.) (0. 1.) (2. 2.) (0. 0.))))
+            (zero (tensor '((0. 0.) (0. 0.))))
+            (id (tensor '((1. 0.) (0. 1.)))))
+        ;; with zero query and key projections each row attends evenly
+        ;; to the rows of its own sequence
+        (test-array (tensor '((1.5 .5) (.5 1.5) (3. 3.) (1. 1.)))
+          (dual-value (((self-attention 2) xs) (list zero zero id))))
+        ;; each row attends only to itself
+        (test-array (tensor '((2. 0.) (0. 2.) (4. 4.) (0. 0.)))
+          (dual-value (((self-attention 1) xs) (list zero zero id))))
+        ;; queries and keys that match rows to themselves strongly, except
+        ;; the zero row, which still attends evenly
+        (test-array (tensor '((2. 0.) (0. 2.) (4. 4.) (1. 1.)))
+          (let ((big (tensor '((100. 0.) (0. 100.)))))
+            (dual-value
+             (((self-attention 2) (tensor '((1. 0.) (0. 1.) (2. 2.) (0. 0.))))
+              (list big id id)))))
+        (let ((block (transformer-block 2 3 2)))
+          (test '((2 2) (2 2) (2 2) (3 2) (3) (2 3) (2)) (block-ls block))
+          ;; the feed-forward residual adds the zero-weighted network
+          (test-array (tensor '((1.5 .5) (.5 1.5) (3. 3.) (1. 1.)))
+            (dual-value
+             (((block-fn block) xs)
+              (list zero zero id
+                    (tensor '((0. 0.) (0. 0.) (0. 0.))) (tensor '(0. 0. 0.))
+                    (tensor '((0. 0. 0.) (0. 0. 0.))) (tensor '(0. 0.))))))))
+      ;; a transformer learns to swap pairs, which needs attention to
+      ;; the other position in the sequence
+      (let* ((pairs '((0 1) (1 0) (0 0) (1 1)))
+             (one-hot (lambda (i) (if (= i 0) '(1. 0.) '(0. 1.))))
+             (xs (tensor (append-map
+                          (lambda (p)
+                            (list (append (one-hot (car p)) '(1. 0.))
+                                  (append (one-hot (cadr p)) '(0. 1.))))
+                          pairs)
+                         generic-storage-class))
+             (ys (tensor (append-map (lambda (p) (map one-hot (reverse p)))
+                                     pairs)
+                         generic-storage-class))
+             (network (stack-blocks (list (transformer-block 4 8 2)
+                                          (dense-block/linear 4 2))))
+             (weights
+              (parameterize ((max-learning-iterations 100)
+                             (learning-rate .01))
+                (adam-gradient-descent
+                 ((l2-loss (block-fn network) (lambda _ #f)) xs ys)
+                 (init-weights (block-ls network) generic-storage-class
+                               test-random-source)))))
+        (test 1. (accuracy (model (block-fn network) weights) xs ys
+                          (lambda _ #f))))
       (test 1. (class= (tensor '(0. 1. 0.)) (tensor '(0.1 0.8 0.1))))
       (test 0. (class= (tensor '(0. 0. 1.)) (tensor '(0.1 0.8 0.1))))
       (test-array (tensor '(0. 1. 1.))

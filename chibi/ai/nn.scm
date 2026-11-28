@@ -300,3 +300,83 @@
         (dbg "pred-ys: " pred-ys))
     (/ (array-sum (class= ys pred-ys))
        (interval-width (array-domain ys) 0))))
+
+;;> \section{Transformers}
+
+;; The maximum of each row of the 2-dimensional \var{a}, as a column.
+(define (array-row-maxima a)
+  (let* ((domain (array-domain a))
+         (lo0 (interval-lower-bound domain 0))
+         (lo1 (interval-lower-bound domain 1))
+         (n (interval-width domain 0))
+         (m (interval-width domain 1))
+         (getter (array-getter a)))
+    (array-copy
+     (make-array (make-interval (vector n 1))
+                 (lambda (i j)
+                   (let lp ((k 1) (res (getter (+ lo0 i) lo1)))
+                     (if (>= k m)
+                         res
+                         (lp (+ k 1) (max res (getter (+ lo0 i) (+ lo1 k)))))))))))
+
+;;> Returns the softmax of each row of the 2-dimensional \var{t}, so
+;;> that each row is non-negative and sums to 1.
+(define (softmax t)
+  (let* ((t (as-dual t))
+         ;; The row maxima don't change the result, they just keep
+         ;; exp from overflowing, so needn't be differentiated.
+         (e (.exp (.- t (const (array-row-maxima (dual-value t)))))))
+    (./ e (.sum-axis e 1))))
+
+;;> Returns an \var{n} x \var{n} array to add to attention scores
+;;> over \var{n} rows made of consecutive sequences of
+;;> \var{seq-len} rows each, so that rows only attend to rows in the
+;;> same sequence.
+(define (attention-mask n seq-len)
+  (array-copy
+   (make-array (make-interval (vector n n))
+               (lambda (i j)
+                 (if (= (quotient i seq-len) (quotient j seq-len)) 0. -1e9)))))
+
+;;> Single-head scaled dot-product self-attention with a residual
+;;> connection.  The rows of the input are consecutive sequences of
+;;> \var{seq-len} rows each, and the weights are the query, key and
+;;> value projections.
+(define (self-attention seq-len)
+  (lambda (t)
+    (lambda (weights)
+      (let* ((t (as-dual t))
+             (domain (array-domain (dual-value t)))
+             (n (interval-width domain 0))
+             (d (interval-width domain 1))
+             (q (.@ t (.transpose (first weights))))
+             (k (.@ t (.transpose (second weights))))
+             (v (.@ t (.transpose (third weights))))
+             (scores (.+ (.* (.@ q (.transpose k)) (/ 1. (sqrt d)))
+                         (const (attention-mask n seq-len)))))
+        (.+ t (.@ (softmax scores) v))))))
+
+;;> A position-wise two-layer network with a residual connection.
+(define (feed-forward t)
+  (lambda (weights)
+    (.+ t ((linear ((relu t) weights)) (cddr weights)))))
+
+;;> A block of \scheme{self-attention} over rows of width \var{d}.
+(define (self-attention-block d seq-len)
+  (block (self-attention seq-len)
+         (list (list d d) (list d d) (list d d))
+         'self-attention))
+
+;;> A block of \scheme{feed-forward} over rows of width \var{d}, with
+;;> a hidden layer of width \var{h}.
+(define (feed-forward-block d h)
+  (block feed-forward
+         (list (list h d) (list h) (list d h) (list d))
+         'feed-forward))
+
+;;> A minimal transformer block, self-attention followed by a
+;;> feed-forward network, each with a residual connection.  Layer
+;;> normalization and multiple heads are omitted.
+(define (transformer-block d h seq-len)
+  (stack-blocks (list (self-attention-block d seq-len)
+                      (feed-forward-block d h))))
