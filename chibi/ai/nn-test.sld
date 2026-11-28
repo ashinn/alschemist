@@ -130,6 +130,18 @@
         (test-array (tensor '((0.)))
           (dual-value (((block-fn (dense-block 2 1)) (tensor '((1. 2.))))
                        weights))))
+      ;; weights in each storage class, with the same random values
+      (let ((weights (map (lambda (storage)
+                            (let ((rs (make-random-source)))
+                              (random-source-pseudo-randomize! rs 1 2)
+                              (init-weights '((2 3) (2)) storage rs)))
+                          (list generic-storage-class f64-storage-class))))
+        (test (list f64-storage-class f64-storage-class)
+            (map array-storage-class (second weights)))
+        (test '((2 3) (2))
+            (map (lambda (w) (vector->list (interval-widths (array-domain w))))
+                 (second weights)))
+        (test-array (first (first weights)) (first (second weights))))
       ;; transformers
       (test-array (tensor '((.5 .5) (.7310586 .2689414) (.5 .5)))
         (dual-value (softmax (tensor '((0. 0.) (1. 0.) (1000. 1000.))))))

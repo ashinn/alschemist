@@ -224,12 +224,13 @@
         (random-source (if (and (pair? o) (pair? (cdr o)))
                            (cadr o)
                            default-random-source)))
-    (specialized-array-reshape
-     (make-specialized-array-from-data
-      (random-sample (fold * 1 shape)
-                     (normal-distribution mean variance random-source))
-      storage)
-     (make-interval (list->vector shape)))))
+    ;; random-sample returns a vector, which is only valid data for
+    ;; the generic storage class, so copy it into the storage.
+    (vector->array
+     (make-interval (list->vector shape))
+     (random-sample (fold * 1 shape)
+                    (normal-distribution mean variance random-source))
+     storage)))
 
 (define (model target weights)
   (lambda (t)
