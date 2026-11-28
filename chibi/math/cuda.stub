@@ -1,0 +1,178 @@
+
+(c-system-include "cuda_runtime.h")
+(c-system-include "cublas_v2.h")
+(c-link "cudart")
+(c-link "cublas")
+
+(c-declare "
+/* A single cuBLAS handle and three device buffers for the gemm
+ * operands, created on first use and grown as needed, so repeated
+ * multiplications don't allocate on the device. */
+static cublasHandle_t cuda_blas_handle = NULL;
+static void *cuda_bufs[3] = {NULL, NULL, NULL};
+static size_t cuda_buf_sizes[3] = {0, 0, 0};
+
+/* Statuses are 0 for success, positive cudaError_t codes, or
+ * negated cublasStatus_t codes. */
+#define CUDA_BLAS_STATUS(s) (-(int)(s))
+
+static const char *cuda_status_string(int status) {
+  if (status >= 0)
+    return cudaGetErrorString((cudaError_t)status);
+  switch ((cublasStatus_t)(-status)) {
+  case CUBLAS_STATUS_NOT_INITIALIZED: return \"cuBLAS not initialized\";
+  case CUBLAS_STATUS_ALLOC_FAILED: return \"cuBLAS allocation failed\";
+  case CUBLAS_STATUS_INVALID_VALUE: return \"cuBLAS invalid value\";
+  case CUBLAS_STATUS_ARCH_MISMATCH: return \"cuBLAS architecture mismatch\";
+  case CUBLAS_STATUS_EXECUTION_FAILED: return \"cuBLAS execution failed\";
+  case CUBLAS_STATUS_INTERNAL_ERROR: return \"cuBLAS internal error\";
+  case CUBLAS_STATUS_NOT_SUPPORTED: return \"cuBLAS not supported\";
+  default: return \"unknown cuBLAS error\";
+  }
+}
+
+static int cuda_device_count(void) {
+  int n = 0;
+  if (cudaGetDeviceCount(&n) != cudaSuccess) {
+    cudaGetLastError();  /* clear the error */
+    return 0;
+  }
+  return n;
+}
+
+static char cuda_name_buf[256];
+static const char *cuda_device_name(int device) {
+  struct cudaDeviceProp prop;
+  if (cudaGetDeviceProperties(&prop, device) != cudaSuccess)
+    return NULL;
+  strncpy(cuda_name_buf, prop.name, sizeof(cuda_name_buf) - 1);
+  cuda_name_buf[sizeof(cuda_name_buf) - 1] = 0;
+  return cuda_name_buf;
+}
+
+static int cuda_ensure_buf(int i, size_t bytes) {
+  cudaError_t err;
+  if (bytes <= cuda_buf_sizes[i]) return 0;
+  if (cuda_bufs[i]) cudaFree(cuda_bufs[i]);
+  cuda_bufs[i] = NULL;
+  cuda_buf_sizes[i] = 0;
+  err = cudaMalloc(&cuda_bufs[i], bytes);
+  if (err != cudaSuccess) return err;
+  cuda_buf_sizes[i] = bytes;
+  return 0;
+}
+
+static int cuda_ensure_handle(void) {
+  cublasStatus_t s;
+  if (cuda_blas_handle) return 0;
+  s = cublasCreate(&cuda_blas_handle);
+  return s == CUBLAS_STATUS_SUCCESS ? 0 : CUDA_BLAS_STATUS(s);
+}
+
+/* Frees the device buffers and the cuBLAS handle. */
+static void cuda_release(void) {
+  int i;
+  for (i = 0; i < 3; i++) {
+    if (cuda_bufs[i]) cudaFree(cuda_bufs[i]);
+    cuda_bufs[i] = NULL;
+    cuda_buf_sizes[i] = 0;
+  }
+  if (cuda_blas_handle) cublasDestroy(cuda_blas_handle);
+  cuda_blas_handle = NULL;
+}
+
+/* Copies a rows x cols matrix with leading dimension ld between the
+ * host and a packed device buffer.  For row-major order a line is a
+ * row, for column-major a column. */
+static int cuda_copy_matrix(int row_major, int rows, int cols, size_t elt,
+                            void *dst, size_t dpitch_elts,
+                            const void *src, size_t spitch_elts,
+                            enum cudaMemcpyKind kind) {
+  int lines = row_major ? rows : cols, width = row_major ? cols : rows;
+  if (lines == 0 || width == 0) return 0;
+  return cudaMemcpy2D(dst, dpitch_elts * elt, src, spitch_elts * elt,
+                      width * elt, lines, kind);
+}
+
+/* The CBLAS enum values, so callers can pass CblasRowMajor etc. */
+#define CUDA_CBLAS_ROW_MAJOR 101
+#define CUDA_CBLAS_NO_TRANS 111
+
+/* C <- alpha op(A) op(B) + beta C, with the same arguments as
+ * cblas_?gemm.  cuBLAS is column-major, and a row-major matrix is
+ * its transpose in column-major order, so a row-major C = AB is
+ * computed as the column-major C' = B'A'. */
+#define CUDA_DEFINE_GEMM(name, T, gemm)                                 \\
+  static int name(int order, int trans_a, int trans_b,                  \\
+                  int M, int N, int K,                                  \\
+                  T alpha, T *A, int lda, T *B, int ldb,                \\
+                  T beta, T *C, int ldc) {                              \\
+    int row_major = (order == CUDA_CBLAS_ROW_MAJOR);                    \\
+    int ta = (trans_a != CUDA_CBLAS_NO_TRANS);                          \\
+    int tb = (trans_b != CUDA_CBLAS_NO_TRANS);                          \\
+    int a_rows = ta ? K : M, a_cols = ta ? M : K;                       \\
+    int b_rows = tb ? N : K, b_cols = tb ? K : N;                       \\
+    /* packed device leading dimensions */                              \\
+    int da = row_major ? a_cols : a_rows;                               \\
+    int db = row_major ? b_cols : b_rows;                               \\
+    int dc = row_major ? N : M;                                         \\
+    size_t elt = sizeof(T);                                             \\
+    int err;                                                            \\
+    cublasStatus_t s;                                                   \\
+    if (M <= 0 || N <= 0) return 0;                                     \\
+    if ((err = cuda_ensure_handle())) return err;                       \\
+    if ((err = cuda_ensure_buf(0, (size_t)a_rows * a_cols * elt + elt))) \\
+      return err;                                                       \\
+    if ((err = cuda_ensure_buf(1, (size_t)b_rows * b_cols * elt + elt))) \\
+      return err;                                                       \\
+    if ((err = cuda_ensure_buf(2, (size_t)M * N * elt))) return err;    \\
+    if ((err = cuda_copy_matrix(row_major, a_rows, a_cols, elt,         \\
+                                cuda_bufs[0], da, A, lda,               \\
+                                cudaMemcpyHostToDevice)))               \\
+      return err;                                                       \\
+    if ((err = cuda_copy_matrix(row_major, b_rows, b_cols, elt,         \\
+                                cuda_bufs[1], db, B, ldb,               \\
+                                cudaMemcpyHostToDevice)))               \\
+      return err;                                                       \\
+    if (beta != 0                                                       \\
+        && (err = cuda_copy_matrix(row_major, M, N, elt,                \\
+                                   cuda_bufs[2], dc, C, ldc,            \\
+                                   cudaMemcpyHostToDevice)))            \\
+      return err;                                                       \\
+    if (da < 1) da = 1;                                                 \\
+    if (db < 1) db = 1;                                                 \\
+    if (row_major)                                                      \\
+      s = gemm(cuda_blas_handle,                                        \\
+               tb ? CUBLAS_OP_T : CUBLAS_OP_N,                          \\
+               ta ? CUBLAS_OP_T : CUBLAS_OP_N,                          \\
+               N, M, K, &alpha, (T*)cuda_bufs[1], db,                   \\
+               (T*)cuda_bufs[0], da, &beta, (T*)cuda_bufs[2], dc);      \\
+    else                                                                \\
+      s = gemm(cuda_blas_handle,                                        \\
+               ta ? CUBLAS_OP_T : CUBLAS_OP_N,                          \\
+               tb ? CUBLAS_OP_T : CUBLAS_OP_N,                          \\
+               M, N, K, &alpha, (T*)cuda_bufs[0], da,                   \\
+               (T*)cuda_bufs[1], db, &beta, (T*)cuda_bufs[2], dc);      \\
+    if (s != CUBLAS_STATUS_SUCCESS) return CUDA_BLAS_STATUS(s);         \\
+    return cuda_copy_matrix(row_major, M, N, elt, C, ldc,               \\
+                            cuda_bufs[2], dc, cudaMemcpyDeviceToHost);  \\
+  }
+
+CUDA_DEFINE_GEMM(cuda_sgemm, float, cublasSgemm)
+CUDA_DEFINE_GEMM(cuda_dgemm, double, cublasDgemm)
+")
+
+(define-c int (%cuda-device-count "cuda_device_count") ())
+(define-c (maybe-null const string) (%cuda-device-name "cuda_device_name")
+  (int))
+(define-c (const string) (%cuda-status-string "cuda_status_string") (int))
+(define-c void (cuda-release! "cuda_release") ())
+
+(define-c int (%cuda-sgemm "cuda_sgemm")
+  (int int int int int int
+   float f32vector int f32vector int
+   float f32vector int))
+(define-c int (%cuda-dgemm "cuda_dgemm")
+  (int int int int int int
+   double f64vector int f64vector int
+   double f64vector int))
