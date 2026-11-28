@@ -16,7 +16,8 @@
           cuda-sgemm cuda-dgemm
           cuda-row-major cuda-col-major cuda-no-trans cuda-trans
           cuda-conj-trans)
-  (include-shared "cuda")
+  ;; Without cuda.so there are just no devices.
+  (include-shared-optionally "cuda" "cuda-unavailable.scm")
   (begin
     ;;> The CBLAS order and transpose values, so the CblasRowMajor
     ;;> and similar constants of a BLAS binding also work.

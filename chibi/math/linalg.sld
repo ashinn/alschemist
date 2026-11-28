@@ -43,6 +43,60 @@
    ((and chibi (not no-ffi))
     (import (srfi 160 base) (srfi 231 base))
     (include-shared "blas")
+    (cond-expand
+     ((library (chibi math cuda))
+      (import (scheme lazy)
+              (only (chibi math cuda) cuda-available? cuda-sgemm cuda-dgemm))
+      (begin
+        ;; Copying to and from the device only pays off for large
+        ;; products, from about these numbers of multiply-adds (M*N*K)
+        ;; on a GTX 1660, which like most consumer cards is much
+        ;; slower in double precision.
+        (define cuda-f32-gemm-volume (* 64 64 64))
+        (define cuda-f64-gemm-volume (* 128 128 128))
+        ;; Checking for a device initializes the CUDA runtime, so is
+        ;; only done for the first product large enough to use it.
+        (define cuda? (delay (cuda-available?)))
+        ;; If CUDA fails, e.g. when another process holds the device
+        ;; memory, warn once and use BLAS from then on.
+        (define (cuda-or-blas cuda-gemm blas-gemm)
+          (lambda args
+            (guard (e (#t
+                       (set! cuda? (delay #f))
+                       (let ((err (current-error-port)))
+                         (write-string
+                          "WARNING: CUDA failed, using BLAS instead: " err)
+                         (write-string (if (error-object? e)
+                                           (error-object-message e)
+                                           "unknown error")
+                                       err)
+                         (for-each (lambda (x) (write-char #\space err)
+                                     (write x err))
+                                   (if (error-object? e)
+                                       (error-object-irritants e)
+                                       (list e)))
+                         (newline err))
+                       (apply blas-gemm args)))
+              (apply cuda-gemm args))))
+        (define cuda-sgemm/blas (cuda-or-blas cuda-sgemm cblas-sgemm))
+        (define cuda-dgemm/blas (cuda-or-blas cuda-dgemm cblas-dgemm))
+        ;; The cuBLAS gemm for an M x K by K x N product, or #f to use
+        ;; BLAS.  It takes the same arguments as the cblas gemm.
+        (define (storage->cuda-gemm storage M N K)
+          (let ((volume (* M N K)))
+            (cond
+             ((and (eq? storage f32-storage-class)
+                   (>= volume cuda-f32-gemm-volume)
+                   (force cuda?))
+              cuda-sgemm/blas)
+             ((and (eq? storage f64-storage-class)
+                   (>= volume cuda-f64-gemm-volume)
+                   (force cuda?))
+              cuda-dgemm/blas)
+             (else #f))))))
+     (else
+      (begin
+        (define (storage->cuda-gemm storage M N K) #f))))
     (begin
       (define (storage->zero storage)
         (cond ((eq? storage c64-storage-class) (make-c64vector 1 0.0))
@@ -185,7 +239,8 @@
                         (N (interval-width (array-domain b) 1))
                         (K (interval-width (array-domain a) 1)))
                     (assert (= K (interval-width (array-domain b) 0)))
-                    ((storage->gemm storage)
+                    ((or (storage->cuda-gemm storage M N K)
+                         (storage->gemm storage))
                      CblasRowMajor trans-a trans-b
                      M N K
                      alpha (array-body a) lda

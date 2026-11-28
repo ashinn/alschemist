@@ -126,6 +126,27 @@
           (array-mul! C (array-copy a generic-storage-class)
                       (array-copy b generic-storage-class) 2 10)
           (test-array (tensor '((-454 -610) (-634 -850))) (values C))))
+;; products large enough to use CUDA when it's available, with
+      ;; integer values so every path gives exact results
+      (for-each
+       (lambda (storage n)
+         (let* ((mat (lambda (r c)
+                       (make-array (make-interval (vector r c))
+                                   (lambda (i j)
+                                     (inexact (- (modulo (+ (* 3 i) j) 5) 2))))))
+                (a (mat n (+ n 3)))
+                (b (mat (+ n 5) (+ n 3)))
+                (expected (array-mul (array-copy a generic-storage-class)
+                                     (array-transpose
+                                      (array-copy b generic-storage-class)))))
+           (test-assert
+               (array-every =
+                            expected
+                            (array-mul (array-copy a storage)
+                                       (array-transpose
+                                        (array-copy b storage)))))))
+       (list f32-storage-class f64-storage-class)
+       '(70 130))
       ;; transposed and lazy operands
       (test-array (tensor '((5. 11.) (11. 25.)) f64-storage-class)
         (let ((a (tensor '((1. 2.) (3. 4.)) f64-storage-class)))
