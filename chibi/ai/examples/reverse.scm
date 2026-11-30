@@ -72,18 +72,29 @@
 ;; rather than learn to reverse, and how well it does on the held-out
 ;; sequences is sensitive to the learning rate and iterations: these
 ;; reach 100% test accuracy, but .05 or .2 for 150 iterations don't.
-;; Takes about 2 minutes.
+;; With a CUDA device the training data and weights are copied to it
+;; once, trained there and copied back, taking about 10 seconds on a
+;; GTX 1660, otherwise (or given --host) on the host in about 2
+;; minutes.
 (define (main args)
-  (parameterize ((max-learning-iterations 300)
-                 (learning-rate .1))
-    (let* ((weights (adam-gradient-descent
-                     ((l2-loss reverse-classifier (lambda _ #f))
-                      reverse-train-xs reverse-train-ys)
-                     reverse-init-weights))
-           (reverse-model (model reverse-classifier weights)))
-      (info "train accuracy: "
-            (accuracy reverse-model reverse-train-xs reverse-train-ys
-                      (lambda _ #f)))
-      (info "test accuracy: "
-            (accuracy reverse-model reverse-test-xs reverse-test-ys
-                      (lambda _ #f))))))
+  (let* ((cuda? (and (cuda-available?) (not (member "--host" args))))
+         (->device (if cuda? array->cuda (lambda (a) a)))
+         (->host (lambda (w)
+                   (let ((w (dual-value w)))
+                     (if (cuda-array? w) (cuda->array w) w)))))
+    (info "training on " (if cuda? (cuda-device-name) "the host"))
+    (parameterize ((max-learning-iterations 300)
+                   (learning-rate .1))
+      (let* ((weights (map ->host
+                           (adam-gradient-descent
+                            ((l2-loss reverse-classifier (lambda _ #f))
+                             (->device reverse-train-xs)
+                             (->device reverse-train-ys))
+                            (map ->device reverse-init-weights))))
+             (reverse-model (model reverse-classifier weights)))
+        (info "train accuracy: "
+              (accuracy reverse-model reverse-train-xs reverse-train-ys
+                        (lambda _ #f)))
+        (info "test accuracy: "
+              (accuracy reverse-model reverse-test-xs reverse-test-ys
+                        (lambda _ #f)))))))

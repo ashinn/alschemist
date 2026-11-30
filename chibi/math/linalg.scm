@@ -328,7 +328,7 @@
    ((null? o)
     a)
    ((null? (cdr o))
-    (array-mul2 a (car o)))
+    (array-mul2/device a (car o)))
    (else
     (let* ((vec (list->vector (cons a o)))
            (splits (array-mul-associate vec))
@@ -337,7 +337,23 @@
         (if (= i j)
             (vector-ref vec i)
             (let ((split (get-split i j)))
-              (array-mul2 (mul i split) (mul (+ split 1) j)))))))))
+              (array-mul2/device (mul i split) (mul (+ split 1) j)))))))))
+
+(define (array-mul2/device a b)
+  (if (or (cuda-array? a) (cuda-array? b))
+      (cuda-array-mul a b)
+      (array-mul2 a b)))
+
+;;> Sets \var{c} to \var{alpha} \var{a} \var{b} + \var{beta} \var{c},
+;;> where \var{alpha} defaults to 1 and \var{beta} to 0, and returns
+;;> \var{c}.
+(define (array-mul! c a b . o)
+  (if (cuda-array? c)
+      (apply cuda-array-mul! c a b o)
+      (apply host-array-mul! c
+             (if (cuda-array? a) (cuda->array a) a)
+             (if (cuda-array? b) (cuda->array b) b)
+             o)))
 
 ;;> Returns \var{a} multiplied by itself \var{pow} times.
 (define (array-mul-expt a pow)
@@ -448,15 +464,27 @@
 ;; arrays a and b, which applies op to all of the corresponding
 ;; elements, (op a_i a_j), and stores the result in a, broadcasting
 ;; where needed.  fast-path is attempted first, and the result of
-;; that is used instead if not #f.
+;; that is used instead if not #f.  If a is on the device, the C++
+;; expression device-expr of x0 (from a) and x1 (b) is used instead.
 ;; Note because the result is stored in a, a must already be of the
 ;; appropriate size, i.e. we only broadcast b dimensions into a, not
 ;; vice versa.
 (define-syntax define-array-elementwise-binary-op
   (syntax-rules ()
-    ((define-array-elementwise-binary-op name op fast-path)
-     (define (name a b)
-       (assert (mutable-array? a))
+    ((define-array-elementwise-binary-op name op fast-path device-expr)
+     (define name
+       (let ()
+         (define (host a b)
+           (host-elementwise-binary-op op fast-path a b))
+         (lambda (a b)
+           (assert (mutable-array? a))
+           (if (cuda-array? a)
+               (cuda-map! device-expr a a b)
+               (host a (if (cuda-array? b) (cuda->array b) b)))))))))
+
+(define-syntax host-elementwise-binary-op
+  (syntax-rules ()
+    ((host-elementwise-binary-op op fast-path a b)
        (let ((b (array-broadcast b (array-domain a))))
          (or (fast-path a b)
              (let ((a-getter (array-getter a))
@@ -492,15 +520,17 @@
                                 (apply b-getter multi-index))
                             multi-index))
                    (array-domain a))
-                  a)))))))))
+                  a))))))))
 
-(define-array-elementwise-binary-op array+! + fast-array+!)
-(define-array-elementwise-binary-op array-! - fast-array-!)
-(define-array-elementwise-binary-op array*! * fast-array*!)
-(define-array-elementwise-binary-op array/! / fast-array/!)
+(define-array-elementwise-binary-op array+! + fast-array+! "x0 + x1")
+(define-array-elementwise-binary-op array-! - fast-array-! "x0 - x1")
+(define-array-elementwise-binary-op array*! * fast-array*! "x0 * x1")
+(define-array-elementwise-binary-op array/! / fast-array/! "x0 / x1")
 
-(define-array-elementwise-binary-op array-min! min (lambda (a b) #f))
-(define-array-elementwise-binary-op array-max! max (lambda (a b) #f))
+(define-array-elementwise-binary-op array-min! min (lambda (a b) #f)
+  "fmin(x0, x1)")
+(define-array-elementwise-binary-op array-max! max (lambda (a b) #f)
+  "fmax(x0, x1)")
 
 ;;> Elementwise in-place array operations.  Applies the operator to
 ;;> each corresponding element of both arrays, and stores the result
@@ -607,6 +637,15 @@
 (define (widest-storage-class arrays)
   (cond
    ((null? arrays) generic-storage-class)
+   ;; Computing with any device array is done on the device, in
+   ;; double precision only if a device array is.
+   ((any cuda-array? arrays)
+    (if (any (lambda (a) (and (cuda-array? a)
+                              (eq? (array-storage-class a)
+                                   cuda-f64-storage-class)))
+             arrays)
+        cuda-f64-storage-class
+        cuda-f32-storage-class))
    ((and (array? (car arrays)) (not (specialized-array? (car arrays))))
     generic-storage-class)
    (else
@@ -633,6 +672,30 @@
         (storage (widest-storage-class arrays)))
     (zeros domain storage)))
 
+;; On the device, apply a C++ expression of x0 ... combining the
+;; arguments with the infix op, n-ary (unary for a single argument),
+;; at most 4 at a time.
+(define (device-infix op unary args)
+  (define (expr n)
+    (let lp ((i 1) (res "x0"))
+      (if (= i n)
+          res
+          (lp (+ i 1)
+              (string-append res " " op " x" (number->string i))))))
+  (cond
+   ((null? (cdr args)) (cuda-map unary (car args)))
+   ((<= (length args) 4) (apply cuda-map (expr (length args)) args))
+   (else (device-infix op unary
+                       (cons (apply cuda-map (expr 4) (take args 4))
+                             (drop args 4))))))
+
+;; As device-infix for a binary function such as fmax.
+(define (device-fold fn args)
+  (let lp ((x (car args)) (ls (cdr args)))
+    (if (null? ls)
+        (if (eq? x (car args)) (cuda-map "x0" x) x)
+        (lp (cuda-map (string-append fn "(x0, x1)") x (car ls)) (cdr ls)))))
+
 ;; First generate a zero array capable of holding the result, add in
 ;; the first array then apply the op on the remaining arrays.  With
 ;; only scalars there's no array to take a storage class from, so use
@@ -641,13 +704,17 @@
 ;; on large exact integers.
 
 (define (array+ . arrays)
-  (if (any array? arrays)
+  (cond
+   ((any cuda-array? arrays) (device-infix "+" "x0" arrays))
+   ((any array? arrays)
       (let ((dest (list-of-arrays->broadcast-dest arrays)))
         (for-each (lambda (array) (array+! dest array)) arrays)
-        dest)
-      (apply + arrays)))
+        dest))
+   (else (apply + arrays))))
 (define (array- . arrays)
-  (if (any array? arrays)
+  (cond
+   ((any cuda-array? arrays) (device-infix "-" "-x0" arrays))
+   ((any array? arrays)
       (let ((dest (list-of-arrays->broadcast-dest arrays)))
         (cond
          ((and (pair? arrays) (null? (cdr arrays)))
@@ -655,17 +722,21 @@
          (else
           (array+! dest (car arrays))
           (for-each (lambda (array) (array-! dest array)) (cdr arrays))))
-        dest)
-      (apply - arrays)))
+        dest))
+   (else (apply - arrays))))
 (define (array* . arrays)
-  (if (any array? arrays)
+  (cond
+   ((any cuda-array? arrays) (device-infix "*" "x0" arrays))
+   ((any array? arrays)
       (let ((dest (list-of-arrays->broadcast-dest arrays)))
         (array+! dest (car arrays))
         (for-each (lambda (array) (array*! dest array)) (cdr arrays))
-        dest)
-      (apply * arrays)))
+        dest))
+   (else (apply * arrays))))
 (define (array/ . arrays)
-  (if (any array? arrays)
+  (cond
+   ((any cuda-array? arrays) (device-infix "/" "(T)1 / x0" arrays))
+   ((any array? arrays)
       (let ((dest (list-of-arrays->broadcast-dest arrays)))
         (cond
          ((and (pair? arrays) (null? (cdr arrays)))
@@ -674,29 +745,41 @@
          (else
           (array+! dest (car arrays))
           (for-each (lambda (array) (array/! dest array)) (cdr arrays))))
-        dest)
-      ;; the reciprocal is inexact, as for arrays
-      (if (and (pair? arrays) (null? (cdr arrays)))
-          (/ 1.0 (car arrays))
-          (apply / arrays))))
+        dest))
+   ;; the reciprocal is inexact, as for arrays
+   ((and (pair? arrays) (null? (cdr arrays)))
+    (/ 1.0 (car arrays)))
+   (else (apply / arrays))))
 
 (define (array-min . arrays)
-  (if (any array? arrays)
-      (let ((dest (list-of-arrays->broadcast-dest arrays)))
-        (array+! dest (car arrays))
-        (for-each (lambda (array) (array-min! dest array)) (cdr arrays))
-        dest)
-      (apply min arrays)))
+  (cond
+   ((any cuda-array? arrays) (device-fold "fmin" arrays))
+   ((any array? arrays)
+    (let ((dest (list-of-arrays->broadcast-dest arrays)))
+      (array+! dest (car arrays))
+      (for-each (lambda (array) (array-min! dest array)) (cdr arrays))
+      dest))
+   (else (apply min arrays))))
 (define (array-max . arrays)
-  (if (any array? arrays)
-      (let ((dest (list-of-arrays->broadcast-dest arrays)))
-        (array+! dest (car arrays))
-        (for-each (lambda (array) (array-max! dest array)) (cdr arrays))
-        dest)
-      (apply max arrays)))
+  (cond
+   ((any cuda-array? arrays) (device-fold "fmax" arrays))
+   ((any array? arrays)
+    (let ((dest (list-of-arrays->broadcast-dest arrays)))
+      (array+! dest (car arrays))
+      (for-each (lambda (array) (array-max! dest array)) (cdr arrays))
+      dest))
+   (else (apply max arrays))))
 
 (define (array-rectify array)
   (array-max 0 array))
+
+;;> Returns 1 for each positive element of \var{array} and 0 for the
+;;> rest, the derivative of \scheme{array-rectify}.
+(define (array-step array)
+  (cond
+   ((cuda-array? array) (cuda-map "x0 > 0 ? (T)1 : (T)0" array))
+   ((array? array) (array-map (lambda (x) (if (<= x 0.) 0. 1.)) array))
+   (else (if (<= array 0.) 0. 1.))))
 
 ;; General mapping.
 
@@ -729,15 +812,31 @@
 (define (array-map-elements proc a)
   (if (array? a) (array-map proc a) (proc a)))
 
-(define (array-exp a) (array-map-elements exp a))
-(define (array-exp! a) (array-map-elements! exp a))
-(define (array-log a) (array-map-elements log a))
-(define (array-log! a) (array-map-elements! log a))
+(define (array-exp a)
+  (if (cuda-array? a) (cuda-map "exp(x0)" a) (array-map-elements exp a)))
+(define (array-exp! a)
+  (if (cuda-array? a) (cuda-map! "exp(x0)" a a) (array-map-elements! exp a)))
+(define (array-log a)
+  (if (cuda-array? a) (cuda-map "log(x0)" a) (array-map-elements log a)))
+(define (array-log! a)
+  (if (cuda-array? a) (cuda-map! "log(x0)" a a) (array-map-elements! log a)))
+
+;; The device expression for raising x0 to the power x1.
+(define (device-expt-expr x)
+  (cond ((eqv? x 1) "x0")
+        ((eqv? x 2) "x0 * x0")
+        ((eqv? x -1) "(T)1 / x0")
+        ((eqv? x .5) "sqrt(x0)")
+        (else "pow(x0, x1)")))
 
 (define (array-expt a x)
-  (array-map-elements (lambda (y) (expt y x)) a))
+  (if (cuda-array? a)
+      (cuda-map (device-expt-expr x) a x)
+      (array-map-elements (lambda (y) (expt y x)) a)))
 (define (array-expt! a x)
-  (array-map-elements! (lambda (y) (expt y x)) a))
+  (if (cuda-array? a)
+      (cuda-map! (device-expt-expr x) a a x)
+      (array-map-elements! (lambda (y) (expt y x)) a)))
 (define (array-square a)
   (array-expt a 2))
 (define (array-square! a)
@@ -753,12 +852,16 @@
 ;;> Returns the sum of all elements in array \var{a}.  Not a norm
 ;;> because it can yield negative results.
 (define (array-sum a)
-  (if (array? a) (array-fold-left + 0 a) a))
+  (cond ((cuda-array? a) (cuda-reduce 'sum "x0" a))
+        ((array? a) (array-fold-left + 0 a))
+        (else a)))
 
 ;;> Returns the sum of the absolute values of all elements in array
 ;;> \var{a}.  Aka the L1-norm, taxicab norm, or Manhattan norm.
 (define (array-1norm a)
-  (if (array? a) (array-fold-left (lambda (acc x) (+ (abs x) acc)) 0 a) a))
+  (cond ((cuda-array? a) (cuda-reduce 'sum "fabs(x0)" a))
+        ((array? a) (array-fold-left (lambda (acc x) (+ (abs x) acc)) 0 a))
+        (else a)))
 
 ;;> Returns the sum of the square of all elements in array \var{a}.
 ;;> Aka the L2-norm, Euclidean norm, Frobenius norm or square norm.
@@ -769,15 +872,24 @@
 ;;> \var{a} raised to the \var{p} power.  Aka the p-norm, this is the
 ;;> generalized form of the above.
 (define (array-norm a p)
-  (expt (if (array? a)
-            (array-fold-left (lambda (acc x) (+ (expt (abs x) p) acc)) 0 a)
-            (expt (abs a) p))
+  (expt (cond
+         ((cuda-array? a) (cuda-reduce 'sum "pow(fabs(x0), x1)" a p))
+         ((array? a)
+          (array-fold-left (lambda (acc x) (+ (expt (abs x) p) acc)) 0 a))
+         (else (expt (abs a) p)))
         (/ p)))
 
 ;;> Returns the maximum absolute value of all elements in array
 ;;> \var{a}.  Aka the max norm or infinity norm.
 (define (array-inf-norm a)
-  (if (array? a) (array-fold-left (lambda (acc x) (max (abs x) acc)) 0 a) a))
+  (cond ((cuda-array? a) (cuda-reduce 'max "fabs(x0)" a))
+        ((array? a) (array-fold-left (lambda (acc x) (max (abs x) acc)) 0 a))
+        (else a)))
+
+(define (array-dot a b)
+  (if (or (cuda-array? a) (cuda-array? b))
+      (cuda-reduce 'sum "x0 * x1" a b)
+      (host-array-dot a b)))
 
 (define array-max-norm array-inf-norm)
 
@@ -887,6 +999,8 @@
     (cond
      ((< (array-dimension a) 2)
       (array-sum a))
+     ((cuda-array? a)
+      (cuda-reduce-axis 'sum "x0" axis a))
      ((> (array-dimension a) 2)
       (error "array-sum-axis not yet supported on higher dimensions" a))
      ((= axis 1)
@@ -895,6 +1009,51 @@
      (else
       ;; (1, m) x (m, n) => (1, n)
       (array-mul (ones (make-interval (vector 1 width)) storage) a)))))
+
+;;> Returns an array of the maximum of each element of an axis of
+;;> \var{a}, defaulting to the last, with that axis of width 1.
+(define (array-max-axis a . o)
+  (let* ((axis (if (pair? o) (car o) (- (array-dimension a) 1)))
+         (domain (array-domain a))
+         (lo (interval-lower-bound domain axis))
+         (width (interval-width domain axis))
+         (getter (array-getter a))
+         (widths (interval-widths domain))
+         (res-domain
+          (make-interval
+           (vector-map (lambda (w i) (if (= i axis) 1 w))
+                       widths
+                       (list->vector (iota (vector-length widths))))))
+         (los (interval-lower-bounds->list domain))
+         (storage (if (specialized-array? a)
+                      (array-storage-class a)
+                      generic-storage-class)))
+    (assert (positive? width))
+    (cond
+     ((cuda-array? a)
+      (cuda-reduce-axis 'max "x0" axis a))
+     ((and (= 2 (array-dimension a)) (= axis 1))
+      (let ((lo0 (interval-lower-bound domain 0)))
+        (array-copy
+         (make-array res-domain
+                     (lambda (i j)
+                       (let lp ((k 1) (res (getter (+ lo0 i) lo)))
+                         (if (>= k width)
+                             res
+                             (lp (+ k 1) (max res (getter (+ lo0 i) (+ lo k))))))))
+         storage)))
+     (else
+      (array-copy
+       (make-array res-domain
+                   (lambda multi-index
+                     (let ((index (map + multi-index los)))
+                       (let lp ((k 0) (res #f))
+                         (if (>= k width)
+                             res
+                             (let ((x (apply getter
+                                             (list-set index axis (+ lo k)))))
+                               (lp (+ k 1) (if res (max res x) x))))))))
+       storage)))))
 
 ;;> Sums the axis and squeezes out the resulting sum axis.
 (define (array-sum-axis/squeeze a . o)
@@ -1011,6 +1170,8 @@
                   (open-output-string))))
     (let lp ((x x))
       (cond
+       ((cuda-array? x)
+        (lp (cuda->array x)))
        ((array? x)
         (write-string "#" out)
         (write (array-dimension x) out)

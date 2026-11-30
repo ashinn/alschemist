@@ -5,6 +5,10 @@
 
 (define (array-of-dual? a)
   (and (array? a)
+       ;; only generic and lazy arrays can hold duals, and looking
+       ;; would read an element back from a device array
+       (not (and (specialized-array? a)
+                 (not (eq? (array-storage-class a) generic-storage-class))))
        (positive? (interval-volume (array-domain a)))
        (let ((elt (array-first a)))
          (or (dual? elt)
@@ -33,11 +37,16 @@
 
 ;; If the array is the result of broadcasting from the domain, narrow
 ;; it back down by summing the broadcast axes, otherwise broadcast it
-;; into the new domain.
-(define (array-un/broadcast v domain)
+;; into the new domain.  A scalar is broadcast into an array on the
+;; same device as like, if any.
+(define (array-un/broadcast v domain . o)
   (cond
    ((not (array? v))
-    (make-specialized-array domain generic-storage-class v))
+    (make-specialized-array domain
+                            (if (and (pair? o) (device-array? (car o)))
+                                (array-storage-class (car o))
+                                generic-storage-class)
+                            v))
    ((equal? (array-domain v) domain)
     v)
    (else
@@ -157,7 +166,8 @@
     (let* ((current-grad (gradients-done? grads d))
            (v (if (promise? v) (force v) v))
            (v (if (array? (dual-value d))
-                  (array-un/broadcast v (array-domain (dual-value d)))
+                  (array-un/broadcast v (array-domain (dual-value d))
+                                      (dual-value d))
                   (array-sum (dual-value v)))))
       (dbg/trace "inc! " (dual-format-label d #t) " = " current-grad " + " v)
       (cond
@@ -258,7 +268,7 @@
 
 (define (dual-rectify a)
   (let ((res (array-rectify (dual-value a)))
-        (non-zeros (array-map (lambda (x) (if (<= x 0.) 0. 1.)) (dual-value a))))
+        (non-zeros (array-step (dual-value a))))
     (dual
      res
      (lambda (self grads)
@@ -329,7 +339,8 @@
          ;; The incoming gradient can un/broadcast to M x N.
          (let ((grad (array-un/broadcast
                       (dual-value (gradients-ref grads self))
-                      (array-domain res))))
+                      (array-domain res)
+                      res)))
            ;; (write `(.@ a += ,(pp grad) ,(pp (array-transpose (dual-value b))))) (newline)
            ;; B' = N x K
            ;; M x N @ N x K => M x K, the A gradient

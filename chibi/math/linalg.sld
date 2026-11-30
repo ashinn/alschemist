@@ -18,13 +18,14 @@
           array-expt array-expt! array-square array-square!
           array-sqrt array-sqrt!
           array-min! array-max! array-min array-max
-          array-rectify array-dot array-convolve
+          array-rectify array-step array-dot array-convolve
+          device-array? array-free!
           array-sum array-1norm array-2norm
           array-inf-norm array-norm array-max-norm
           array-mean array-rows array-columns
           array-select-columns array-unselect-columns
           array-select array-select/copy
-          array-diag array-sum-axis array-sum-axis/squeeze
+          array-diag array-sum-axis array-sum-axis/squeeze array-max-axis
           array-sum-rows array-normalize-rows
           array-of zeros ones
           write-array pretty-print-array
@@ -38,6 +39,37 @@
           (rename array/! array-div-elements!)
           (rename array+! array-add-elements!)
           (rename array-! array-sub-elements!))
+  ;; Arrays on a CUDA device are computed on there.
+  (cond-expand
+   ((library (chibi math cuda))
+    (import (only (chibi math cuda)
+                  cuda-array? cuda->array cuda-free! cuda-map cuda-map!
+                  cuda-reduce cuda-reduce-axis cuda-array-mul cuda-array-mul!
+                  cuda-f32-storage-class cuda-f64-storage-class)))
+   (else
+    (begin
+      (define (cuda-array? x) #f)
+      (define (cuda-free! x) #f)
+      (define cuda-f32-storage-class #f)
+      (define cuda-f64-storage-class #f)
+      (define (no-cuda . args) (error "CUDA support not available"))
+      (define cuda->array no-cuda)
+      (define cuda-map no-cuda)
+      (define cuda-map! no-cuda)
+      (define cuda-reduce no-cuda)
+      (define cuda-reduce-axis no-cuda)
+      (define cuda-array-mul no-cuda)
+      (define cuda-array-mul! no-cuda))))
+  (begin
+    ;;> Returns true iff \var{a} is an array on a device such as a GPU,
+    ;;> where computations should be done with whole-array operations
+    ;;> rather than \scheme{array-map}.
+    (define (device-array? a) (cuda-array? a))
+    ;;> Frees the device memory of \var{a} if it's a device array,
+    ;;> without waiting for it to be garbage collected, after which it
+    ;;> and any arrays sharing its memory can't be used.  Does nothing
+    ;;> for other arrays.
+    (define (array-free! a) (cuda-free! a)))
   (include "linalg.scm")
   (cond-expand
    ((and chibi (not no-ffi))
@@ -267,7 +299,7 @@
                                                  (array-domain b) 1))))))
          (else
           (general-array-mul2 a b))))
-      (define (array-mul! c a b . o)
+      (define (host-array-mul! c a b . o)
         (let* ((storage (array-storage-class c))
                (alpha (if (pair? o)
                           (scalar->uvector (car o) storage)
@@ -350,22 +382,24 @@
               a)))
          (else
           #f)))
-      (define (array-dot a b)
+      (define (host-array-dot a b)
         (cond
          ((and (vectorizable-array? a)
                (vectorizable-array? b)
                (eq? (array-storage-class a) (array-storage-class b))
+               (equal? (interval-widths (array-domain a))
+                       (interval-widths (array-domain b)))
                (storage->dot (array-storage-class a)))
           => (lambda (dot)
                (dot (interval-volume (array-domain a))
-                    (array-body a) (vector-ref (array-coeffs a) 1)
-                    (array-body b) (vector-ref (array-coeffs b) 1))))
+                    (array-body a) (array-vectorized-step a)
+                    (array-body b) (array-vectorized-step b))))
          (else (general-array-dot a b))))
       ))
    (else
     (begin
       (define array-mul2 general-array-mul2)
-      (define (array-mul! c a b . o)
+      (define (host-array-mul! c a b . o)
         (let ((alpha (if (pair? o) (car o) 1))
               (beta (if (and (pair? o) (pair? (cdr o))) (cadr o) 0)))
           (general-array-mul! alpha a b beta c)))
@@ -373,5 +407,5 @@
       (define (fast-array-! a b) #f)
       (define (fast-array*! a b) #f)
       (define (fast-array/! a b) #f)
-      (define array-dot general-array-dot)
+      (define host-array-dot general-array-dot)
       ))))

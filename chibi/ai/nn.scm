@@ -77,27 +77,27 @@
                            (gradient loss deflated-weights))
                       (+ revs 1)))))))))
 
-;; Each update is computed elementwise as a single lazy array-map,
-;; then copied once into the weight's storage, so the weights and
-;; optimizer state keep the storage they started with (e.g. f32).
-;; Composing the arithmetic with array+ and the like would instead
-;; allocate at each step, and in generic storage when any of the
-;; arrays involved are lazy.
+;; Each update is computed with whole-array operations, which run on
+;; the device for device arrays, then copied once into the weight's
+;; storage, so the weights and optimizer state keep the storage they
+;; started with (e.g. f32) rather than the generic storage that host
+;; array operations can produce.
 (define (update-map like proc . args)
   (let ((like (dual-value like))
-        (args (map dual-value args)))
-    (if (array? like)
-        (array-copy (apply array-map proc args)
-                    (if (specialized-array? like)
-                        (array-storage-class like)
-                        generic-storage-class))
-        (apply proc args))))
+        (res (apply proc (map dual-value args))))
+    (if (and (specialized-array? like)
+             (not (device-array? like))
+             (not (and (specialized-array? res)
+                       (eq? (array-storage-class res)
+                            (array-storage-class like)))))
+        (array-copy res (array-storage-class like))
+        res)))
 
 (define (naked-i w) w)
 (define (naked-d w) w)
 (define (naked-u w g)
   (let* ((rate (learning-rate))
-         (res (update-map w (lambda (w g) (- w (* rate g))) w g)))
+         (res (update-map w (lambda (w g) (array- w (array* rate g))) w g)))
     (dbg "update: " (dual-label w) " => " `(- ,w (* ,rate ,g))
          " => " res)
     (dual-with-label (as-dual res) (dual-label w))))
@@ -112,9 +112,11 @@
 (define (velocity-u w g)
   (let* ((mu (velocity-retained))
          (rate (learning-rate))
-         (v (update-map (car w) (lambda (v g) (- (* mu v) (* rate g)))
+         (v (update-map (car w) (lambda (v g) (array- (array* mu v) (array* rate g)))
                         (cadr w) g)))
-    (list (dual-with-label (as-dual (update-map (car w) + (car w) v))
+    (list (dual-with-label (as-dual (update-map (car w)
+                                                array+
+                                                (car w) v))
                            (dual-label (car w)))
           v)))
 
@@ -125,10 +127,11 @@
   (array+ (array* (dual-value decay-rate) (dual-value average))
           (array* (array- 1. (dual-value decay-rate)) (dual-value x))))
 
-;; As smooth, the decaying average of x, elementwise in an update-map.
+;; As smooth, the decaying average of x, for an update-map.
 (define (smooth-of decay)
   (let ((keep (dual-value decay)))
-    (lambda (average x) (+ (* keep average) (* (- 1. keep) x)))))
+    (lambda (average x)
+      (array+ (array* keep average) (array* (- 1. keep) x)))))
 
 (define (rms-i w)
   (list w (if (array? (dual-value w)) (zeros (dual-value w)) 0.)))
@@ -138,11 +141,13 @@
   (let* ((rate (learning-rate))
          (eps (gradient-stabilizer))
          (smooth-r (smooth-of (gradient-decay-rate)))
-         (r (update-map (car w) (lambda (r g) (smooth-r r (* g g)))
+         (r (update-map (car w) (lambda (r g) (smooth-r r (array-square g)))
                         (cadr w) g)))
     (list (dual-with-label
            (as-dual (update-map (car w)
-                                (lambda (w g r) (- w (/ (* rate g) (+ (sqrt r) eps))))
+                                (lambda (w g r)
+                                  (array- w (array/ (array* rate g)
+                                                    (array+ (array-sqrt r) eps))))
                                 (car w) g r))
            (dual-label (car w)))
           r)))
@@ -160,12 +165,14 @@
          (eps (gradient-stabilizer))
          (smooth-r (smooth-of (gradient-decay-rate)))
          (smooth-v (smooth-of (velocity-retained)))
-         (r (update-map (car w) (lambda (r g) (smooth-r r (* g g)))
+         (r (update-map (car w) (lambda (r g) (smooth-r r (array-square g)))
                         (car (cddr w)) g))
          (v (update-map (car w) smooth-v (cadr w) g)))
     (list (dual-with-label
            (as-dual (update-map (car w)
-                                (lambda (w v r) (- w (/ (* rate v) (+ (sqrt r) eps))))
+                                (lambda (w v r)
+                                  (array- w (array/ (array* rate v)
+                                                    (array+ (array-sqrt r) eps))))
                                 (car w) v r))
            (dual-label (car w)))
           v
@@ -331,29 +338,13 @@
 
 ;;> \section{Transformers}
 
-;; The maximum of each row of the 2-dimensional \var{a}, as a column.
-(define (array-row-maxima a)
-  (let* ((domain (array-domain a))
-         (lo0 (interval-lower-bound domain 0))
-         (lo1 (interval-lower-bound domain 1))
-         (n (interval-width domain 0))
-         (m (interval-width domain 1))
-         (getter (array-getter a)))
-    (array-copy
-     (make-array (make-interval (vector n 1))
-                 (lambda (i j)
-                   (let lp ((k 1) (res (getter (+ lo0 i) lo1)))
-                     (if (>= k m)
-                         res
-                         (lp (+ k 1) (max res (getter (+ lo0 i) (+ lo1 k)))))))))))
-
 ;;> Returns the softmax of each row of the 2-dimensional \var{t}, so
 ;;> that each row is non-negative and sums to 1.
 (define (softmax t)
   (let* ((t (as-dual t))
          ;; The row maxima don't change the result, they just keep
          ;; exp from overflowing, so needn't be differentiated.
-         (e (.exp (.- t (const (array-row-maxima (dual-value t)))))))
+         (e (.exp (.- t (const (array-max-axis (dual-value t) 1))))))
     (./ e (.sum-axis e 1))))
 
 ;;> Returns an \var{n} x \var{n} array to add to attention scores

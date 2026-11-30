@@ -7,6 +7,7 @@
           (srfi 231)
           (chibi ai nn)
           (chibi math autodiff)
+          (chibi math cuda)
           (chibi math debug)
           (chibi math linalg))
   (export reverse-network reverse-train-xs reverse-train-ys

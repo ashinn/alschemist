@@ -1,8 +1,12 @@
 
+(c-system-include "cuda.h")
 (c-system-include "cuda_runtime.h")
 (c-system-include "cublas_v2.h")
+(c-system-include "nvrtc.h")
+(c-link "cuda")
 (c-link "cudart")
 (c-link "cublas")
+(c-link "nvrtc")
 
 (c-declare "
 /* A single cuBLAS handle and three device buffers for the gemm
@@ -12,11 +16,26 @@ static cublasHandle_t cuda_blas_handle = NULL;
 static void *cuda_bufs[3] = {NULL, NULL, NULL};
 static size_t cuda_buf_sizes[3] = {0, 0, 0};
 
-/* Statuses are 0 for success, positive cudaError_t codes, or
- * negated cublasStatus_t codes. */
+/* Statuses are 0 for success, positive cudaError_t codes, negated
+ * cublasStatus_t codes, or CUresult and nvrtcResult codes offset by
+ * the following, plus a few of our own. */
 #define CUDA_BLAS_STATUS(s) (-(int)(s))
+#define CUDA_DRIVER_BASE 100000
+#define CUDA_NVRTC_BASE 200000
+#define CUDA_FREED_STATUS 300001
+#define CUDA_DRIVER_STATUS(r) ((r) == CUDA_SUCCESS ? 0 : CUDA_DRIVER_BASE + (int)(r))
+#define CUDA_NVRTC_STATUS(r) ((r) == NVRTC_SUCCESS ? 0 : CUDA_NVRTC_BASE + (int)(r))
 
 static const char *cuda_status_string(int status) {
+  const char *str = NULL;
+  if (status == CUDA_FREED_STATUS)
+    return \"use of a freed device buffer\";
+  if (status >= CUDA_NVRTC_BASE)
+    return nvrtcGetErrorString((nvrtcResult)(status - CUDA_NVRTC_BASE));
+  if (status >= CUDA_DRIVER_BASE) {
+    cuGetErrorString((CUresult)(status - CUDA_DRIVER_BASE), &str);
+    return str ? str : \"unknown CUDA driver error\";
+  }
   if (status >= 0)
     return cudaGetErrorString((cudaError_t)status);
   switch ((cublasStatus_t)(-status)) {
@@ -160,13 +179,359 @@ static int cuda_copy_matrix(int row_major, int rows, int cols, size_t elt,
 
 CUDA_DEFINE_GEMM(cuda_sgemm, float, cublasSgemm)
 CUDA_DEFINE_GEMM(cuda_dgemm, double, cublasDgemm)
+
+/**************************************************************/
+/* Device buffers */
+
+/* A device buffer, freed back to the pool by the GC finalizer or
+ * explicitly by cuda_buffer_free, after which ptr is NULL. */
+typedef struct cuda_buffer {
+  void *ptr;
+  size_t bytes;  /* as requested */
+  size_t size;   /* as allocated, a power of two */
+} cuda_buffer;
+
+/* A caching allocator: freed device memory is kept in free lists by
+ * power-of-two size and reused, since cudaMalloc and cudaFree are
+ * slow and synchronize the device.  All work is on the default
+ * stream, so a reused block is only written after any earlier
+ * kernel reading it has finished. */
+#define CUDA_POOL_BUCKETS 64
+#define CUDA_MIN_BUCKET 8
+typedef struct cuda_pool_node {
+  void *ptr;
+  struct cuda_pool_node *next;
+} cuda_pool_node;
+static cuda_pool_node *cuda_pool[CUDA_POOL_BUCKETS];
+static size_t cuda_live_bytes = 0, cuda_cached_bytes = 0;
+static int cuda_last_status = 0;
+
+static int cuda_bucket(size_t bytes, size_t *size) {
+  int b = CUDA_MIN_BUCKET;
+  size_t s = (size_t)1 << CUDA_MIN_BUCKET;
+  while (s < bytes) { s <<= 1; b++; }
+  *size = s;
+  return b;
+}
+
+static void cuda_pool_put(void *ptr, size_t size) {
+  size_t s;
+  int b = cuda_bucket(size, &s);
+  cuda_pool_node *node = (cuda_pool_node*) malloc(sizeof(cuda_pool_node));
+  if (!node) { cudaFree(ptr); return; }
+  node->ptr = ptr;
+  node->next = cuda_pool[b];
+  cuda_pool[b] = node;
+  cuda_cached_bytes += size;
+}
+
+/* Frees all cached blocks back to the device. */
+static void cuda_pool_empty(void) {
+  int b;
+  cuda_pool_node *node, *next;
+  for (b = 0; b < CUDA_POOL_BUCKETS; b++) {
+    for (node = cuda_pool[b]; node; node = next) {
+      next = node->next;
+      cudaFree(node->ptr);
+      free(node);
+    }
+    cuda_pool[b] = NULL;
+  }
+  cuda_cached_bytes = 0;
+}
+
+/* Returns a new buffer of at least bytes, or NULL setting
+ * cuda_last_status.  If the device is out of memory the cached
+ * blocks are freed and the allocation retried, but freeing
+ * unreachable buffers is up to the caller (by running the GC). */
+static cuda_buffer *cuda_buffer_alloc(size_t bytes) {
+  size_t size;
+  int b = cuda_bucket(bytes, &size);
+  void *ptr = NULL;
+  cudaError_t err;
+  cuda_buffer *res;
+  if (cuda_pool[b]) {
+    cuda_pool_node *node = cuda_pool[b];
+    cuda_pool[b] = node->next;
+    ptr = node->ptr;
+    free(node);
+    cuda_cached_bytes -= size;
+  } else {
+    err = cudaMalloc(&ptr, size);
+    if (err == cudaErrorMemoryAllocation) {
+      cudaGetLastError();
+      cuda_pool_empty();
+      err = cudaMalloc(&ptr, size);
+    }
+    if (err != cudaSuccess) {
+      cudaGetLastError();
+      cuda_last_status = err;
+      return NULL;
+    }
+  }
+  res = (cuda_buffer*) malloc(sizeof(cuda_buffer));
+  if (!res) {
+    cuda_pool_put(ptr, size);
+    cuda_last_status = cudaErrorMemoryAllocation;
+    return NULL;
+  }
+  res->ptr = ptr;
+  res->bytes = bytes;
+  res->size = size;
+  cuda_live_bytes += size;
+  return res;
+}
+
+/* Returns the buffer's memory to the pool. */
+static void cuda_buffer_free(cuda_buffer *buf) {
+  if (buf->ptr) {
+    cuda_pool_put(buf->ptr, buf->size);
+    cuda_live_bytes -= buf->size;
+    buf->ptr = NULL;
+  }
+}
+
+static void cuda_buffer_finalize(cuda_buffer *buf) {
+  cuda_buffer_free(buf);
+  free(buf);
+}
+
+static int cuda_buffer_freed(cuda_buffer *buf) {
+  return buf->ptr == NULL;
+}
+
+static int cuda_last_status_get(void) { return cuda_last_status; }
+static size_t cuda_live_bytes_get(void) { return cuda_live_bytes; }
+static size_t cuda_cached_bytes_get(void) { return cuda_cached_bytes; }
+
+/* Frees the device buffers and the cuBLAS handle. */
+static void cuda_release_all(void) {
+  cuda_release();
+  cuda_pool_empty();
+}
+
+#define CUDA_CHECK_LIVE(buf) if (!(buf)->ptr) return CUDA_FREED_STATUS
+
+/* Element access, in elements of elt bytes. */
+static double cuda_buffer_ref(cuda_buffer *buf, int elt, int64_t i) {
+  float f;
+  double d = 0;
+  if (!buf->ptr) return 0;
+  if (elt == 4) {
+    cudaMemcpy(&f, (char*)buf->ptr + i * 4, 4, cudaMemcpyDeviceToHost);
+    return f;
+  }
+  cudaMemcpy(&d, (char*)buf->ptr + i * 8, 8, cudaMemcpyDeviceToHost);
+  return d;
+}
+
+static int cuda_buffer_set(cuda_buffer *buf, int elt, int64_t i, double v) {
+  float f = (float)v;
+  CUDA_CHECK_LIVE(buf);
+  return cudaMemcpy((char*)buf->ptr + i * elt, elt == 4 ? (void*)&f : (void*)&v,
+                    elt, cudaMemcpyHostToDevice);
+}
+
+static int cuda_buffer_zero(cuda_buffer *buf, int64_t at, int64_t bytes) {
+  CUDA_CHECK_LIVE(buf);
+  return cudaMemset((char*)buf->ptr + at, 0, bytes);
+}
+
+/* Copies count elements between host uvectors and buffers. */
+#define CUDA_DEFINE_TRANSFER(up, down, T)                               \
+  static int up(cuda_buffer *buf, int64_t at, T *src,                   \
+                int64_t start, int64_t count) {                         \
+    CUDA_CHECK_LIVE(buf);                                               \
+    return cudaMemcpy((T*)buf->ptr + at, src + start, count * sizeof(T), \
+                      cudaMemcpyHostToDevice);                          \
+  }                                                                     \
+  static int down(cuda_buffer *buf, int64_t at, T *dst,                 \
+                  int64_t start, int64_t count) {                       \
+    CUDA_CHECK_LIVE(buf);                                               \
+    return cudaMemcpy(dst + start, (T*)buf->ptr + at, count * sizeof(T), \
+                      cudaMemcpyDeviceToHost);                          \
+  }
+
+CUDA_DEFINE_TRANSFER(cuda_upload_f32, cuda_download_f32, float)
+CUDA_DEFINE_TRANSFER(cuda_upload_f64, cuda_download_f64, double)
+
+static int cuda_buffer_copy(cuda_buffer *to, int64_t at, cuda_buffer *from,
+                            int64_t start, int64_t bytes) {
+  CUDA_CHECK_LIVE(to);
+  CUDA_CHECK_LIVE(from);
+  return cudaMemcpy((char*)to->ptr + at, (char*)from->ptr + start, bytes,
+                    cudaMemcpyDeviceToDevice);
+}
+
+static int cuda_synchronize(void) {
+  return cudaDeviceSynchronize();
+}
+
+/**************************************************************/
+/* Kernels, compiled at runtime with NVRTC. */
+
+typedef struct cuda_kernel {
+  CUfunction f;
+} cuda_kernel;
+
+static char cuda_log[16384];
+static const char *cuda_log_get(void) { return cuda_log; }
+
+/* Compiles the CUDA C++ src and returns its kernel named name, or
+ * NULL setting cuda_last_status, and for a compile error, the log. */
+static cuda_kernel *cuda_compile(const char *src, const char *name) {
+  nvrtcProgram prog;
+  nvrtcResult r;
+  CUresult cr;
+  CUmodule module;
+  CUfunction func;
+  cuda_kernel *res;
+  char arch[64], *ptx;
+  const char *opts[1];
+  size_t size;
+  int major = 0, minor = 0, err;
+  cuda_log[0] = 0;
+  /* initializes the runtime's primary context for the driver API */
+  if ((err = cudaFree(0)) != cudaSuccess
+      || (err = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0))
+      || (err = cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, 0))) {
+    cuda_last_status = err;
+    return NULL;
+  }
+  snprintf(arch, sizeof(arch), \"--gpu-architecture=compute_%d%d\", major, minor);
+  opts[0] = arch;
+  r = nvrtcCreateProgram(&prog, src, \"kernel.cu\", 0, NULL, NULL);
+  if (r != NVRTC_SUCCESS) {
+    cuda_last_status = CUDA_NVRTC_STATUS(r);
+    return NULL;
+  }
+  r = nvrtcCompileProgram(prog, 1, opts);
+  if (r != NVRTC_SUCCESS) {
+    if (nvrtcGetProgramLogSize(prog, &size) == NVRTC_SUCCESS
+        && size < sizeof(cuda_log))
+      nvrtcGetProgramLog(prog, cuda_log);
+    nvrtcDestroyProgram(&prog);
+    cuda_last_status = CUDA_NVRTC_STATUS(r);
+    return NULL;
+  }
+  nvrtcGetPTXSize(prog, &size);
+  ptx = (char*) malloc(size);
+  if (!ptx) {
+    nvrtcDestroyProgram(&prog);
+    cuda_last_status = cudaErrorMemoryAllocation;
+    return NULL;
+  }
+  nvrtcGetPTX(prog, ptx);
+  nvrtcDestroyProgram(&prog);
+  cr = cuModuleLoadData(&module, ptx);
+  free(ptx);
+  if (cr == CUDA_SUCCESS)
+    cr = cuModuleGetFunction(&func, module, name);
+  if (cr != CUDA_SUCCESS) {
+    cuda_last_status = CUDA_DRIVER_STATUS(cr);
+    return NULL;
+  }
+  res = (cuda_kernel*) malloc(sizeof(cuda_kernel));
+  if (!res) {
+    cuda_last_status = cudaErrorMemoryAllocation;
+    return NULL;
+  }
+  res->f = func;
+  return res;
+}
+
+/* The kernel parameters, which the generated kernels declare
+ * identically.  Each operand is a strided view of a buffer, with
+ * offsets and strides in elements, or a scalar value if p is
+ * NULL.  The kernels iterate over the n elements of an ndim
+ * dimensional domain of the given widths, and reductions also over
+ * len elements with stride rstride[i] in operand i. */
+#define CUDA_MAX_DIMS 4
+#define CUDA_MAX_ARGS 4
+typedef struct {
+  const void *p;
+  long long off;
+  long long stride[CUDA_MAX_DIMS];
+  double value;
+} cuda_arg;
+
+typedef struct {
+  long long n;
+  long long ndim;
+  long long width[CUDA_MAX_DIMS];
+  cuda_arg out;
+  cuda_arg a[CUDA_MAX_ARGS];
+  long long len;
+  long long rstride[CUDA_MAX_ARGS];
+} cuda_params;
+
+/* Launches k with ints holding n, ndim, the widths, len, then for
+ * the output and each argument its offset, strides, and for the
+ * arguments their rstride, and values the scalar arguments. */
+static int cuda_launch(cuda_kernel *k, int blocks, int threads,
+                       cuda_buffer *out, cuda_buffer *a0, cuda_buffer *a1,
+                       cuda_buffer *a2, cuda_buffer *a3,
+                       int64_t *ints, double *values) {
+  cuda_params P;
+  cuda_buffer *args[CUDA_MAX_ARGS];
+  void *kargs[1];
+  int i, d, j = 0;
+  CUresult r;
+  args[0] = a0; args[1] = a1; args[2] = a2; args[3] = a3;
+  memset(&P, 0, sizeof(P));
+  P.n = ints[j++];
+  P.ndim = ints[j++];
+  for (d = 0; d < CUDA_MAX_DIMS; d++) P.width[d] = ints[j++];
+  P.len = ints[j++];
+  CUDA_CHECK_LIVE(out);
+  P.out.p = out->ptr;
+  P.out.off = ints[j++];
+  for (d = 0; d < CUDA_MAX_DIMS; d++) P.out.stride[d] = ints[j++];
+  for (i = 0; i < CUDA_MAX_ARGS; i++) {
+    if (args[i]) {
+      CUDA_CHECK_LIVE(args[i]);
+      P.a[i].p = args[i]->ptr;
+    }
+    P.a[i].off = ints[j++];
+    for (d = 0; d < CUDA_MAX_DIMS; d++) P.a[i].stride[d] = ints[j++];
+    P.rstride[i] = ints[j++];
+    P.a[i].value = values[i];
+  }
+  kargs[0] = &P;
+  r = cuLaunchKernel(k->f, blocks, 1, 1, threads, 1, 1, 0, NULL, kargs, NULL);
+  return CUDA_DRIVER_STATUS(r);
+}
+
+/* gemm on row-major matrices already on the device, at element
+ * offsets into their buffers, as C' = B'A' in column-major. */
+#define CUDA_DEFINE_DEVICE_GEMM(name, T, gemm)                          \
+  static int name(int trans_a, int trans_b, int M, int N, int K,        \
+                  double alpha, cuda_buffer *A, int64_t offa, int lda,  \
+                  cuda_buffer *B, int64_t offb, int ldb,                \
+                  double beta, cuda_buffer *C, int64_t offc, int ldc) { \
+    T a = (T)alpha, b = (T)beta;                                        \
+    int err;                                                            \
+    cublasStatus_t s;                                                   \
+    CUDA_CHECK_LIVE(A); CUDA_CHECK_LIVE(B); CUDA_CHECK_LIVE(C);         \
+    if (M <= 0 || N <= 0) return 0;                                     \
+    if ((err = cuda_ensure_handle())) return err;                       \
+    s = gemm(cuda_blas_handle,                                          \
+             trans_b ? CUBLAS_OP_T : CUBLAS_OP_N,                       \
+             trans_a ? CUBLAS_OP_T : CUBLAS_OP_N,                       \
+             N, M, K, &a, (T*)B->ptr + offb, ldb,                       \
+             (T*)A->ptr + offa, lda, &b, (T*)C->ptr + offc, ldc);       \
+    return s == CUBLAS_STATUS_SUCCESS ? 0 : CUDA_BLAS_STATUS(s);        \
+  }
+
+CUDA_DEFINE_DEVICE_GEMM(cuda_device_sgemm, float, cublasSgemm)
+CUDA_DEFINE_DEVICE_GEMM(cuda_device_dgemm, double, cublasDgemm)
 ")
 
 (define-c int (%cuda-device-count "cuda_device_count") ())
 (define-c (maybe-null const string) (%cuda-device-name "cuda_device_name")
   (int))
 (define-c (const string) (%cuda-status-string "cuda_status_string") (int))
-(define-c void (cuda-release! "cuda_release") ())
+(define-c void (cuda-release! "cuda_release_all") ())
 
 (define-c int (%cuda-sgemm "cuda_sgemm")
   (int int int int int int
@@ -176,3 +541,49 @@ CUDA_DEFINE_GEMM(cuda_dgemm, double, cublasDgemm)
   (int int int int int int
    double f64vector int f64vector int
    double f64vector int))
+
+(define-c-struct cuda_buffer
+  predicate: cuda-buffer?
+  finalizer: cuda_buffer_finalize
+  (size_t bytes cuda-buffer-bytes))
+
+(define-c-struct cuda_kernel predicate: cuda-kernel?)
+
+(define-c (maybe-null free cuda_buffer) (%cuda-buffer-alloc "cuda_buffer_alloc")
+  (size_t))
+(define-c void (%cuda-buffer-free! "cuda_buffer_free") (cuda_buffer))
+(define-c boolean (cuda-buffer-freed? "cuda_buffer_freed") (cuda_buffer))
+(define-c int (%cuda-last-status "cuda_last_status_get") ())
+(define-c size_t (cuda-memory-used "cuda_live_bytes_get") ())
+(define-c size_t (cuda-memory-cached "cuda_cached_bytes_get") ())
+(define-c double (%cuda-buffer-ref "cuda_buffer_ref")
+  (cuda_buffer int int64_t))
+(define-c int (%cuda-buffer-set! "cuda_buffer_set")
+  (cuda_buffer int int64_t double))
+(define-c int (%cuda-buffer-zero! "cuda_buffer_zero")
+  (cuda_buffer int64_t int64_t))
+(define-c int (%cuda-upload-f32 "cuda_upload_f32")
+  (cuda_buffer int64_t f32vector int64_t int64_t))
+(define-c int (%cuda-download-f32 "cuda_download_f32")
+  (cuda_buffer int64_t f32vector int64_t int64_t))
+(define-c int (%cuda-upload-f64 "cuda_upload_f64")
+  (cuda_buffer int64_t f64vector int64_t int64_t))
+(define-c int (%cuda-download-f64 "cuda_download_f64")
+  (cuda_buffer int64_t f64vector int64_t int64_t))
+(define-c int (%cuda-buffer-copy! "cuda_buffer_copy")
+  (cuda_buffer int64_t cuda_buffer int64_t int64_t))
+(define-c int (%cuda-synchronize "cuda_synchronize") ())
+(define-c (maybe-null cuda_kernel) (%cuda-compile "cuda_compile")
+  (string string))
+(define-c string (%cuda-log "cuda_log_get") ())
+(define-c int (%cuda-launch "cuda_launch")
+  (cuda_kernel int int cuda_buffer
+   (maybe-null cuda_buffer) (maybe-null cuda_buffer)
+   (maybe-null cuda_buffer) (maybe-null cuda_buffer)
+   s64vector f64vector))
+(define-c int (%cuda-device-sgemm "cuda_device_sgemm")
+  (int int int int int double cuda_buffer int64_t int
+   cuda_buffer int64_t int double cuda_buffer int64_t int))
+(define-c int (%cuda-device-dgemm "cuda_device_dgemm")
+  (int int int int int double cuda_buffer int64_t int
+   cuda_buffer int64_t int double cuda_buffer int64_t int))

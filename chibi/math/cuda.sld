@@ -1,6 +1,6 @@
 
-;;> A minimal CUDA binding: device queries and BLAS-style matrix
-;;> multiplication with cuBLAS.
+;;> A minimal CUDA binding: device queries, BLAS-style matrix
+;;> multiplication with cuBLAS, and arrays on the device.
 ;;>
 ;;> \scheme{cuda-sgemm} and \scheme{cuda-dgemm} take the same arguments
 ;;> as \scheme{cblas_sgemm} and \scheme{cblas_dgemm}, including
@@ -11,13 +11,22 @@
 ;;> freed with \scheme{cuda-release!}.
 
 (define-library (chibi math cuda)
-  (import (scheme base) (srfi 160 base))
+  (import (scheme base) (scheme list) (srfi 69) (srfi 160 base)
+          (srfi 231) (srfi 231 base)
+          (only (chibi ast) gc) (chibi assert))
   (export cuda-available? cuda-device-count cuda-device-name cuda-release!
           cuda-sgemm cuda-dgemm
           cuda-row-major cuda-col-major cuda-no-trans cuda-trans
-          cuda-conj-trans)
+          cuda-conj-trans
+          ;; device arrays
+          cuda-f32-storage-class cuda-f64-storage-class
+          cuda-storage-class? cuda-array? array->cuda cuda->array
+          cuda-free! cuda-synchronize cuda-memory-used cuda-memory-cached
+          cuda-map cuda-map! cuda-reduce cuda-reduce-axis
+          cuda-array-mul cuda-array-mul!)
   ;; Without cuda.so there are just no devices.
   (include-shared-optionally "cuda" "cuda-unavailable.scm")
+  (include "cuda.scm")
   (begin
     ;;> The CBLAS order and transpose values, so the CblasRowMajor
     ;;> and similar constants of a BLAS binding also work.
@@ -74,10 +83,6 @@
           (if (trans? trans-a) (check 'A A K M lda) (check 'A A M K lda))
           (if (trans? trans-b) (check 'B B N K ldb) (check 'B B K N ldb))
           (check 'C C M N ldc))))
-
-    (define (check-status who status)
-      (if (not (zero? status))
-          (error "CUDA error" who (%cuda-status-string status))))
 
     ;;> C <- alpha op(A) op(B) + beta C in single precision, where
     ;;> op(A) is \var{M} x \var{K}, op(B) is \var{K} x \var{N}, and
