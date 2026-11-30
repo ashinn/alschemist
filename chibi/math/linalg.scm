@@ -708,7 +708,7 @@
 ;; Larger expressions have their lazy arguments computed first, which
 ;; bounds the operands of a kernel, and the work repeated when a lazy
 ;; array is used more than once.
-(define max-lazy-slots 8)
+(define max-lazy-slots 16)
 (define max-lazy-ops 32)
 
 ;; The Lazy-Array-Info of a, or #f if it's not a lazy array.
@@ -748,9 +748,10 @@
   (cond ((lazy-array-info x) => lazy-array-info-ops) (else 0)))
 
 ;; Returns a lazy array applying op to args, at least one of which is
-;; an array.  This is done for every operation on lazy arrays, so
-;; counts the slots and ops and checks the domains in a single pass.
-(define (make-lazy-array op args)
+;; an array, computed into storage, by default the widest of args.
+;; This is done for every operation on lazy arrays, so counts the
+;; slots and ops and checks the domains in a single pass.
+(define (make-lazy-array op args . o)
   (let lp ((ls args) (slots 0) (ops 1) (domain #f) (same? #t))
     (if (pair? ls)
         (let ((x (car ls)))
@@ -767,11 +768,11 @@
                                  (equal? d domain))))))))
         (cond
          ((or (> slots max-lazy-slots) (> ops max-lazy-ops))
-          (make-lazy-array op (map array-force args)))
+          (apply make-lazy-array op (map array-force args) o))
          ((or (eq? op values)
               (and same?
                    (every zero? (interval-lower-bounds->list domain))))
-          (%make-lazy-array op args domain slots ops))
+          (%make-lazy-array op args domain slots ops o))
          (else
           (let* ((domain (list-of-arrays->broadcast-domain
                           (filter array? args)))
@@ -783,12 +784,16 @@
                             args)))
             (%make-lazy-array op args domain
                               (fold + 0 (map lazy-arg-slots args))
-                              (fold + 1 (map lazy-arg-ops args)))))))))
+                              (fold + 1 (map lazy-arg-ops args))
+                              o)))))))
 
-(define (%make-lazy-array op args domain slots ops)
+(define (%make-lazy-array op args domain slots ops o)
   (let ((info (make-lazy-array-info
                op args domain
-               (widest-storage-class (if (eq? op expt) (list (car args)) args))
+               (if (and (pair? o) (car o))
+                   (car o)
+                   (widest-storage-class
+                    (if (eq? op expt) (list (car args)) args)))
                slots ops #f)))
     (make-array domain (lazy-getter info))))
 
@@ -808,12 +813,19 @@
 ;;> Returns a lazy view of \var{a}, so that arithmetic with it
 ;;> (\scheme{array+}, \scheme{array-exp} and the like) builds lazy
 ;;> arrays to be computed together by \scheme{array-force}, rather
-;;> than computing each operation separately.  Returns \var{a} if it's
-;;> already lazy or a number.
-(define (array-lazy a)
-  (if (and (array? a) (not (lazy-array? a)))
-      (make-lazy-array values (list a))
-      a))
+;;> than computing each operation separately.  If \var{storage} is
+;;> given the view is computed into it, otherwise into the storage
+;;> class of \var{a}.  Returns \var{a} if it's a number, or already
+;;> lazy and computed into \var{storage}.
+(define (array-lazy a . o)
+  (let ((storage (and (pair? o) (car o))))
+    (cond
+     ((not (array? a)) a)
+     ((and (lazy-array? a)
+           (or (not storage) (eq? storage (array-storage a))))
+      a)
+     (else
+      (make-lazy-array values (list a) storage)))))
 
 ;; 1 for positive x, otherwise 0, the derivative of rectification.
 (define (step x)
@@ -865,7 +877,8 @@
      (else
       (make-lazy-array (lazy-array-info-op info)
                        (map (lambda (x) (lazy-rebuild x leaf-proc))
-                            (lazy-array-info-args info)))))))
+                            (lazy-array-info-args info))
+                       (lazy-array-info-storage info))))))
 
 ;; The arrays the lazy array a is computed from.
 (define (lazy-leaves a)
@@ -956,6 +969,8 @@
 ;; if not a number) between them, since it's specialized on.
 (define (lazy-shape->expr shape)
   (cond
+   ((and (not (pair? shape)) (negative? shape))
+    (string-append "y" (number->string (- -1 shape))))
    ((not (pair? shape))
     (string-append "x" (number->string shape)))
    ((eqv? expt-code (car shape))
@@ -984,6 +999,17 @@
 ;; (each once) and numbers.  Lazy arrays already computed use their
 ;; result, and other generalized arrays are copied to the host first.
 (define (lazy-render xs)
+  (call-with-values (lambda () (lazy-render-shapes xs '()))
+    (lambda (shapes operands)
+      (if (and (> (length operands) max-kernel-operands) (any lazy-array? xs))
+          (lazy-render (map array-force xs))
+          (values (map lazy-shape-expr shapes) operands)))))
+
+;; Returns the shapes of xs and their operands as for lazy-render,
+;; where the lazy arrays in outputs other than the one being rendered
+;; are shapes -1, -2 ... by their position in outputs, referring to
+;; the outputs y0, y1 ... of the same kernel.
+(define (lazy-render-shapes xs outputs)
   (let ((slots '())
         (n 0))
     (define (slot! x)
@@ -994,19 +1020,27 @@
           (set! slots (cons (cons x i) slots))
           (set! n (+ n 1))
           i))))
-    (define (render x)
+    (define (output-index x)
+      (let lp ((ls outputs) (i 0))
+        (cond ((null? ls) #f)
+              ((eq? x (car ls)) i)
+              (else (lp (cdr ls) (+ i 1))))))
+    (define (render x top)
       (let ((info (lazy-array-info x)))
         (cond
          ((and info (lazy-array-info-result info)) => slot!)
+         ((and info (not (eq? x top)) (pair? outputs) (output-index x))
+          => (lambda (i) (- -1 i)))
          (info
           (let ((op (lazy-array-info-op info))
                 (args (lazy-array-info-args info)))
             (if (eq? op expt)
-                (let ((base (render (car args))))
+                (let ((base (render (car args) top)))
                   (list expt-code base
                         (and (number? (cadr args)) (cadr args))
-                        (render (cadr args))))
-                (cons (lazy-op-code op) (map render args)))))
+                        (render (cadr args) top)))
+                (cons (lazy-op-code op)
+                      (map (lambda (y) (render y top)) args)))))
          ((and (array? x) (not (specialized-array? x)))
           (slot! (array-copy x (if (eq? (widest-storage-class xs)
                                         cuda-f64-storage-class)
@@ -1014,14 +1048,199 @@
                                    f32-storage-class))))
          (else
           (slot! x)))))
-    (let ((shapes (map render xs)))
-      (if (and (> n max-kernel-operands) (any lazy-array? xs))
-          (lazy-render (map array-force xs))
-          (values (map lazy-shape-expr shapes)
-                  (reverse (map car slots)))))))
+    (let ((shapes (map (lambda (x) (render x x)) xs)))
+      (values shapes (reverse (map car slots))))))
+
+;; The output references in shape.
+(define (shape-refs shape)
+  (cond ((not (pair? shape))
+         (if (negative? shape) (list (- -1 shape)) '()))
+        ((eqv? expt-code (car shape))
+         (append (shape-refs (cadr shape)) (shape-refs (cadr (cddr shape)))))
+        (else
+         (append-map shape-refs (cdr shape)))))
+
+;; Shape with each output reference -1-i replaced by -1-(pos i).
+(define (shape-renumber shape pos)
+  (cond ((not (pair? shape))
+         (if (negative? shape) (- -1 (vector-ref pos (- -1 shape))) shape))
+        ((eqv? expt-code (car shape))
+         (list expt-code
+               (shape-renumber (cadr shape) pos)
+               (car (cddr shape))
+               (shape-renumber (cadr (cddr shape)) pos)))
+        (else
+         (cons (car shape)
+               (map (lambda (x) (shape-renumber x pos)) (cdr shape))))))
+
+;; The most outputs of a kernel computing a group of lazy arrays.
+(define max-group-outputs 8)
+
+;; A group of lazy device arrays rendered for a segmented kernel: the
+;; arrays in the order computed, their domain and storage classes,
+;; their expressions, which can refer to earlier outputs, and the
+;; operands.  Groups with equal keys share a kernel.
+(define-record-type Lazy-Group
+  (make-lazy-group key arrays domain storages exprs operands)
+  lazy-group?
+  (key lazy-group-key)
+  (arrays lazy-group-arrays)
+  (domain lazy-group-domain)
+  (storages lazy-group-storages)
+  (exprs lazy-group-exprs)
+  (operands lazy-group-operands))
+
+;; Renders the lazy device arrays xs to be computed by a segmented
+;; kernel, or returns #f if they can't be.
+(define (lazy-render-group xs)
+  (let* ((domain (array-domain (car xs)))
+         (widths (interval-widths domain)))
+    (and (<= (length xs) max-group-outputs)
+         (every (lambda (x)
+                  (and (device-storage? (array-storage x))
+                       (equal? widths (interval-widths (array-domain x)))))
+                xs)
+         (call-with-values (lambda () (lazy-render-shapes xs xs))
+           (lambda (shapes operands)
+             (and (<= (length operands) max-kernel-operands)
+                  (every (lambda (x)
+                           (or (number? x)
+                               (and (cuda-segment-array? x)
+                                    (equal? widths
+                                            (interval-widths (array-domain x))))))
+                         operands)
+                  (let* ((plan (lazy-group-plan shapes))
+                         (order (car plan))
+                         (exprs (cdr plan)))
+                    (let ((arrays (map (lambda (i) (list-ref xs i)) order)))
+                      (make-lazy-group
+                       (list exprs
+                             (map (lambda (x) (storage-tag (array-storage x)))
+                                  arrays)
+                             (map (lambda (x)
+                                    (if (number? x)
+                                        x
+                                        (storage-tag (array-storage-class x))))
+                                  operands))
+                       arrays
+                       domain
+                       (map array-storage arrays)
+                       exprs
+                       operands)))))))))
+
+(define (storage-tag storage)
+  (if (eq? storage cuda-f64-storage-class) 'f64 'f32))
+
+;; The order to compute the shapes of a group in, and their
+;; expressions in that order, which are the same for every pass
+;; through e.g. a training loop, so are cached.
+(define lazy-group-plans (make-hash-table equal?))
+
+(define (lazy-group-plan shapes)
+  (or (hash-table-ref/default lazy-group-plans shapes #f)
+      (let* ((order (shapes-order shapes))
+             (pos (make-vector (length shapes) 0)))
+        (for-each (lambda (i k) (vector-set! pos i k))
+                  order (iota (length order)))
+        (let ((plan (cons order
+                          (map (lambda (i)
+                                 (lazy-shape->expr
+                                  (shape-renumber (list-ref shapes i) pos)))
+                               order))))
+          (hash-table-set! lazy-group-plans shapes plan)
+          plan))))
+
+;; The indices of shapes ordered so that each comes after those it
+;; refers to.
+(define (shapes-order shapes)
+  (let ((refs (list->vector (map shape-refs shapes)))
+        (done (make-vector (length shapes) #f)))
+    (let visit ((ls (iota (length shapes))) (res '()))
+      (cond
+       ((null? ls) (reverse res))
+       ((vector-ref done (car ls)) (visit (cdr ls) res))
+       (else
+        (let ((i (car ls)))
+          (vector-set! done i #t)
+          (visit (cdr ls)
+                 (cons i (visit-refs (vector-ref refs i) refs done res)))))))))
+
+(define (visit-refs ls refs done res)
+  (cond
+   ((null? ls) res)
+   ((vector-ref done (car ls)) (visit-refs (cdr ls) refs done res))
+   (else
+    (let ((i (car ls)))
+      (vector-set! done i #t)
+      (visit-refs (cdr ls) refs done
+                  (cons i (visit-refs (vector-ref refs i) refs done res)))))))
+
+;;> Forces the arrays in each of the lists \var{groups} as by
+;;> \scheme{array-force}, returning lists of the results.  The arrays
+;;> in a group are computed together, so a lazy array in a group
+;;> which others in it are computed from is only computed once.  On
+;;> the device each group is computed by a single kernel, shared by
+;;> all the groups computing the same expressions over arrays of the
+;;> same shapes, such as the updates of each weight of a model.
+(define (array-force-groups groups)
+  (let lp ((ls groups) (batches '()))
+    (if (pair? ls)
+        (let ((pending (delete-duplicates
+                        (filter lazy-array? (car ls))
+                        eq?)))
+          (cond
+           ((null? pending)
+            (lp (cdr ls) batches))
+           ((and (device-storage? (array-storage (car pending)))
+                 (lazy-render-group pending))
+            => (lambda (g)
+                 (lp (cdr ls)
+                     (cond
+                      ((assoc (lazy-group-key g) batches)
+                       => (lambda (b) (set-cdr! b (cons g (cdr b))) batches))
+                      (else (cons (list (lazy-group-key g) g) batches))))))
+           (else
+            (lazy-force-in-order pending)
+            (lp (cdr ls) batches))))
+        (begin
+          (for-each
+           (lambda (b)
+             (let* ((gs (reverse (cdr b)))
+                    (g (car gs)))
+               (for-each
+                (lambda (g outs)
+                  (for-each (lambda (x res)
+                              (lazy-array-info-result-set! (lazy-array-info x) res))
+                            (lazy-group-arrays g)
+                            outs))
+                gs
+                (cuda-map-segments (lazy-group-exprs g)
+                                   (lazy-group-storages g)
+                                   (map (lambda (g)
+                                          (cons (lazy-group-domain g)
+                                                (lazy-group-operands g)))
+                                        gs)))))
+           batches)
+          (map (lambda (g) (map array-force g)) groups)))))
+
+;; Forces the lazy arrays xs one at a time, those with fewer
+;; operations first, using the results of those already forced.
+(define (lazy-force-in-order xs)
+  (if (null? (cdr xs))
+      (array-force (car xs))
+      (let lp ((xs xs))
+        (when (pair? xs)
+          (let ((x (fold (lambda (x best)
+                           (if (< (lazy-arg-ops x) (lazy-arg-ops best)) x best))
+                         (car xs)
+                         (cdr xs))))
+            (lazy-array-info-result-set!
+             (lazy-array-info x)
+             (array-force (lazy-rebuild x (lambda (a) a))))
+            (lp (remove (lambda (y) (eq? x y)) xs)))))))
 
 ;; The most operands a kernel takes.
-(define max-kernel-operands 8)
+(define max-kernel-operands 16)
 
 ;;> Returns \var{a} computed into a specialized array if it's lazy,
 ;;> in the widest storage class of the arrays it's computed from (on
@@ -1039,13 +1258,20 @@
 
 (define (lazy-compute a info)
   (cond
-   ((eq? values (lazy-array-info-op info))
-    (let ((x (car (lazy-array-info-args info))))
-      (if (specialized-array? x) x (array-copy x (lazy-array-info-storage info)))))
+   ((let ((x (car (lazy-array-info-args info))))
+      (and (eq? values (lazy-array-info-op info))
+           (specialized-array? x)
+           (eq? (array-storage-class x) (lazy-array-info-storage info))
+           x)))
    ((device-storage? (lazy-array-info-storage info))
     (call-with-values (lambda () (lazy-render (list a)))
       (lambda (exprs args)
-        (apply cuda-map (car exprs) args))))
+        (let ((res (apply cuda-map (car exprs) args))
+              (storage (lazy-array-info-storage info)))
+          (if (eq? storage (array-storage-class res))
+              res
+              (cuda-map! "x0" (make-specialized-array (array-domain res) storage)
+                         res))))))
    (else
     (array-copy a (lazy-array-info-storage info)))))
 

@@ -20,7 +20,8 @@
           array-min! array-max! array-min array-max
           array-rectify array-step array-dot array-convolve
           device-array? array-free!
-          array-lazy array-force lazy-array? lazy-array-expression
+          array-lazy array-force array-force-groups
+          lazy-array? lazy-array-expression
           array-sum array-1norm array-2norm
           array-inf-norm array-norm array-max-norm
           array-mean array-rows array-columns
@@ -46,11 +47,13 @@
     (import (only (chibi math cuda)
                   cuda-array? cuda->array cuda-free! cuda-map cuda-map!
                   cuda-reduce cuda-reduce-axis cuda-array-mul cuda-array-mul!
+                  cuda-map-segments cuda-segment-array?
                   cuda-f32-storage-class cuda-f64-storage-class)))
    (else
     (begin
       (define (cuda-array? x) #f)
       (define (cuda-free! x) #f)
+      (define (cuda-segment-array? x) #f)
       (define cuda-f32-storage-class #f)
       (define cuda-f64-storage-class #f)
       (define (no-cuda . args) (error "CUDA support not available"))
@@ -60,7 +63,8 @@
       (define cuda-reduce no-cuda)
       (define cuda-reduce-axis no-cuda)
       (define cuda-array-mul no-cuda)
-      (define cuda-array-mul! no-cuda))))
+      (define cuda-array-mul! no-cuda)
+      (define cuda-map-segments no-cuda))))
   (begin
     ;;> Returns true iff \var{a} is an array on a device such as a GPU,
     ;;> where computations should be done with whole-array operations

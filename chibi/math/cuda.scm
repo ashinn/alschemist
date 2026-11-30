@@ -238,20 +238,20 @@
 ;; Kernels
 
 ;; The kernels are generated from an elementwise C++ expression over
-;; the arguments x0 ... x7, all of the computation type T (double if
+;; the arguments x0 ... x15, all of the computation type T (double if
 ;; any array involved is, otherwise float), compiled with NVRTC on
 ;; first use and cached.  Each kernel takes a Params struct laid out
 ;; as cuda_params in cuda.stub.
 
 (define max-dims 4)
-(define max-args 8)
+(define max-args 16)
 
 (define kernel-prelude
   (string-append
    "struct Arg { const void *p; long long off; long long stride[4];"
    " double value; };\n"
    "struct Params { long long n; long long ndim; long long width[4];"
-   " Arg out; Arg a[8]; long long len; long long rstride[8]; };\n"
+   " Arg out; Arg a[16]; long long len; long long rstride[16]; };\n"
    "#define INF __longlong_as_double(0x7ff0000000000000LL)\n"))
 
 (define reductions
@@ -356,7 +356,9 @@
 (define (get-kernel kind expr reduction out-ctype arg-ctypes)
   (let ((key (list kind expr reduction out-ctype arg-ctypes)))
     (or (hash-table-ref/default kernel-cache key #f)
-        (let* ((src (kernel-source kind expr reduction out-ctype arg-ctypes))
+        (let* ((src (if (eq? kind 'segments)
+                        (segment-kernel-source expr out-ctype arg-ctypes)
+                        (kernel-source kind expr reduction out-ctype arg-ctypes)))
                (k (%cuda-compile src "k")))
           (if (not k)
               (let ((status (%cuda-last-status)))
@@ -367,21 +369,29 @@
 
 ;; The kernel parameters are packed into an s64vector as cuda_launch
 ;; in cuda.stub expects: the reduction threads, the number of
-;; dimensions, raw-dims widths and len, then the output's offset and
-;; strides, then for each argument its offset, strides and rstride.
+;; dimensions, raw-dims widths and len, then the output's address,
+;; offset and
+;; strides, then for each argument its address (0 for scalars),
+;; offset, strides and rstride.
 ;; cuda_launch drops width-1 dimensions and merges contiguous ones to
 ;; leave at most max-dims.
 (define raw-dims 8)
 (define out-base (+ 3 raw-dims))
-(define arg-base (+ out-base 1 raw-dims))
-(define arg-ints (+ 2 raw-dims))
+(define arg-base (+ out-base 2 raw-dims))
+(define arg-ints (+ 3 raw-dims))
 (define reduce-threads 512)
 
-;; Stores the offset of x into ints at base, and its strides
-;; broadcast to widths after it, returning the stride along axis
-;; instead of storing it.  x is a device array, or a vector of a
+;; Stores the address and offset of x into ints at base, and its
+;; strides broadcast to widths after them, returning the stride along
+;; axis instead of storing it.  x is a device array, or a vector of a
 ;; buffer, its C type, offset and list of strides.
 (define (put-operand! ints base x widths axis)
+  (s64vector-set! ints base
+                  (%cuda-buffer-address
+                   (if (vector? x) (vector-ref x 0) (array-body x))))
+  (put-strides! ints (+ base 1) x widths axis))
+
+(define (put-strides! ints base x widths axis)
   (cond
    ((vector? x)
     (s64vector-set! ints base (vector-ref x 2))
@@ -438,33 +448,28 @@
     (if axis
         (s64vector-set! ints (+ 2 raw-dims) (list-ref widths axis)))
     (put-operand! ints out-base out widths axis)
-    (let lp ((ls args) (i 0) (bufs '()) (ctypes '()))
+    (let lp ((ls args) (i 0) (ctypes '()))
       (cond
        ((pair? ls)
         (let ((x (car ls))
               (base (+ arg-base (* i arg-ints))))
           (cond
            ((array? x)
-            (s64vector-set! ints (+ base 1 raw-dims)
+            (s64vector-set! ints (+ base 2 raw-dims)
                             (put-operand! ints base x widths axis))
-            (lp (cdr ls) (+ i 1)
-                (cons (array-body x) bufs) (cons (array-ctype x) ctypes)))
+            (lp (cdr ls) (+ i 1) (cons (array-ctype x) ctypes)))
            ((real? x)
             (f64vector-set! scalars i (inexact x))
-            (lp (cdr ls) (+ i 1) (cons #f bufs) (cons #f ctypes)))
+            (lp (cdr ls) (+ i 1) (cons #f ctypes)))
            (else
             (error "CUDA arguments must be real" x)))))
        ((< i max-args)
-        (lp ls (+ i 1) (cons #f bufs) (cons #f ctypes)))
+        (lp ls (+ i 1) (cons #f ctypes)))
        (else
         (let ((k (get-kernel kind expr reduction
                              (if (vector? out) (vector-ref out 1) (array-ctype out))
                              (reverse ctypes))))
-          (check-status
-           'cuda-kernel
-           (apply %cuda-launch k
-                  (if (vector? out) (vector-ref out 0) (array-body out))
-                  (append (reverse bufs) (list ints scalars))))))))))
+          (check-status 'cuda-kernel (%cuda-launch k ints scalars))))))))
 
 ;; The broadcast widths of the arrays among args, right aligned as
 ;; in numpy.
@@ -520,7 +525,7 @@
 ;;> Stores into each element of the device array \var{out} the value
 ;;> of the CUDA C++ expression \var{expr} applied to the
 ;;> corresponding elements of \var{args}, which are referred to as
-;;> \code{x0} to \code{x7} in \var{expr}, of type \code{T}.  The
+;;> \code{x0} to \code{x15} in \var{expr}, of type \code{T}.  The
 ;;> \var{args} are arrays, broadcast to \var{out}, or real numbers.
 ;;> Host arrays are copied to the device first.  For example,
 ;;> \scheme{(cuda-map! "x0 * x1 + 1" out a 2)} computes 2a + 1.
@@ -590,6 +595,230 @@
      (lambda (operands)
        (run-kernel 'reduce-axis expr kind out operands widths axis)))
     out))
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; Segmented kernels
+
+;; A segmented kernel computes several outputs y0 ... from the same
+;; expressions over each of several segments of arrays of the same
+;; shape, with the segments along the y axis of the grid.  Its
+;; parameters are laid out as cuda_segment_params in cuda.stub: the
+;; scalar values shared by all segments, then for each segment its
+;; numbers of rows and columns, the address and row and column
+;; strides of each array argument, and the addresses of the outputs,
+;; which are packed.  The arrays are viewed as matrices of their last
+;; dimension by the rest, which covers e.g. transposed matrices.
+
+(define segment-param-ints 488)
+(define max-segment-outputs 8)
+
+(define (segment-ints arg-ctypes n-outs)
+  (+ 2 (* 3 (count values arg-ctypes)) n-outs))
+
+(define (segment-kernel-source exprs out-ctypes arg-ctypes)
+  (let* ((compute (if (or (member "double" out-ctypes)
+                          (member "double" arg-ctypes))
+                      "double"
+                      "float"))
+         (size (segment-ints arg-ctypes (length out-ctypes))))
+    (join
+     `("struct Params { double value[" ,(num max-args) "];"
+       " long long t[" ,(num segment-param-ints) "]; };\n"
+       "#define INF __longlong_as_double(0x7ff0000000000000LL)\n"
+       "typedef " ,compute " T;\n"
+       "extern \"C\" __global__ void k(Params P) {\n"
+       "  const long long *s = P.t + (long long)blockIdx.y * " ,(num size) ";\n"
+       "  const long long cols = s[1], n = s[0] * cols;\n"
+       "  const long long step = (long long)gridDim.x * blockDim.x;\n"
+       "  for (long long i = (long long)blockIdx.x * blockDim.x"
+       " + threadIdx.x; i < n; i += step) {\n"
+       "    const long long r = i / cols, c = i - r * cols;\n"
+       ,@(let lp ((ls arg-ctypes) (i 0) (j 2) (res '()))
+           (cond
+            ((null? ls) (reverse res))
+            ((car ls)
+             (lp (cdr ls) (+ i 1) (+ j 3)
+                 (cons (string-append
+                        "    const T x" (num i) " = (T)((const " (car ls)
+                        "*)s[" (num j) "])[r * s[" (num (+ j 1))
+                        "] + c * s[" (num (+ j 2)) "]];\n")
+                       res)))
+            (else
+             (lp (cdr ls) (+ i 1) j
+                 (cons (string-append "    const T x" (num i)
+                                      " = (T)P.value[" (num i) "];\n")
+                       res)))))
+       ,@(map (lambda (expr i)
+                (string-append "    const T y" (num i) " = (T)(" expr ");\n"))
+              exprs
+              (iota (length exprs)))
+       ,@(let ((base (- size (length out-ctypes))))
+           (map (lambda (ctype i)
+                  (string-append "    ((" ctype "*)s[" (num (+ base i))
+                                 "])[i] = (" ctype ")y" (num i) ";\n"))
+                out-ctypes
+                (iota (length out-ctypes))))
+       "  }\n"
+       "}\n"))))
+
+;; The numbers of rows and columns and the row and column strides of
+;; the device array a viewed as a matrix of its last dimension (of
+;; width more than 1) by the rest, or #f if its other dimensions
+;; can't be merged.
+(define (array-matrix-view a)
+  (let ((coeffs (array-coeffs a))
+        (widths (interval-widths (array-domain a))))
+    (case (vector-length widths)
+      ((1)
+       (if (> (vector-ref widths 0) 1)
+           (list 1 (vector-ref widths 0) 0 (vector-ref coeffs 1))
+           (list 1 1 0 0)))
+      ((2)
+       (let ((w0 (vector-ref widths 0)) (w1 (vector-ref widths 1)))
+         (cond
+          ((> w1 1)
+           (list w0 w1 (if (> w0 1) (vector-ref coeffs 1) 0)
+                 (vector-ref coeffs 2)))
+          ((> w0 1) (list 1 w0 0 (vector-ref coeffs 1)))
+          (else (list 1 1 0 0)))))
+      (else (array-matrix-view/general a)))))
+
+(define (array-matrix-view/general a)
+  (let* ((domain (array-domain a))
+         (coeffs (array-coeffs a))
+         (dims (filter (lambda (d) (> (interval-width domain d) 1))
+                       (iota (array-dimension a)))))
+    (if (null? dims)
+        (list 1 1 0 0)
+        (let* ((rdims (reverse dims))
+               (last (car rdims))
+               (rows (cdr rdims)))
+          (let lp ((ds rows) (rows-n 1) (inner #f))
+            (cond
+             ((null? ds)
+              (list rows-n (interval-width domain last)
+                    (if inner (vector-ref coeffs (+ inner 1)) 0)
+                    (vector-ref coeffs (+ last 1))))
+             ((or (not inner)
+                  (= (vector-ref coeffs (+ (car ds) 1))
+                     (* (vector-ref coeffs (+ inner 1))
+                        (interval-width domain inner))))
+              (lp (cdr ds) (* rows-n (interval-width domain (car ds)))
+                  (or inner (car ds))))
+             (else #f)))))))
+
+;;> Returns true iff \var{a} is a device array which can be an
+;;> argument to \scheme{cuda-map-segments}, i.e. its dimensions other
+;;> than the last can be viewed as one, as for packed arrays and
+;;> transposed matrices.
+(define (cuda-segment-array? a)
+  (and (cuda-array? a)
+       (or (<= (array-dimension a) 2) (array-matrix-view a))
+       #t))
+
+;;> Computes the CUDA C++ expressions \var{exprs} elementwise over
+;;> each of the \var{segments}, in as few kernels as possible, and
+;;> returns a list for each segment of new device arrays of the
+;;> results, in the corresponding \var{storages}.  Each segment is a
+;;> list of a domain and the arguments, referred to as \code{x0} ...
+;;> in the expressions, which are device arrays with the widths of
+;;> the domain (see \scheme{cuda-segment-array?}), or real numbers,
+;;> which must be the same for every segment.  The expressions can
+;;> also refer to the results of earlier expressions, as \code{y0}
+;;> ....  For example, with exprs \scheme{("x0 * x1" "y0 + x0")} each
+;;> segment \scheme{(domain a 2)} computes 2a and 3a.
+(define (cuda-map-segments exprs storages segments)
+  (assert (= (length exprs) (length storages)))
+  (if (> (length exprs) max-segment-outputs)
+      (error "too many outputs for a CUDA kernel" (length exprs)))
+  (if (null? segments)
+      '()
+      (let* ((args0 (cdar segments))
+             (arg-ctypes
+              (map (lambda (x) (and (array? x) (array-ctype x))) args0))
+             (per-launch (quotient segment-param-ints
+                                   (segment-ints arg-ctypes (length exprs)))))
+        (if (> (length args0) max-args)
+            (error "too many arguments for a CUDA kernel" (length args0)))
+        (let lp ((segs segments) (res '()))
+          (if (null? segs)
+              (reverse res)
+              (let* ((n (min per-launch (length segs)))
+                     (outs (run-segments exprs storages arg-ctypes
+                                         (take segs n))))
+                (lp (drop segs n) (append-reverse outs res))))))))
+
+(define (run-segments exprs storages arg-ctypes segs)
+  (let* ((args0 (cdar segs))
+         (size (segment-ints arg-ctypes (length exprs)))
+         (ints (make-s64vector segment-param-ints 0))
+         (scalars (make-f64vector max-args 0.))
+         (out-ctypes (map (lambda (st) (elt->ctype (storage-elt st))) storages)))
+    (let lp ((ls args0) (i 0))
+      (when (pair? ls)
+        (if (real? (car ls)) (f64vector-set! scalars i (inexact (car ls))))
+        (lp (cdr ls) (+ i 1))))
+    (let lp ((ls segs) (base 0) (max-n 0) (res '()))
+      (cond
+       ((pair? ls)
+        (let* ((domain (caar ls))
+               (widths (interval-widths domain))
+               (n (interval-volume domain))
+               (outs (map (lambda (st) (make-cuda-array domain st)) storages)))
+          (if (not (= (length (cdar ls)) (length args0)))
+              (error "CUDA segments must have the same number of arguments"
+                     (cdar ls) args0))
+          (let arg-lp ((args (cdar ls)) (args0 args0) (ctypes arg-ctypes)
+                       (j (+ base 2)) (dims #f))
+            (cond
+             ((pair? args)
+              (let ((x (car args)))
+                (cond
+                 ((array? x)
+                  (let ((view (and (or (eq? domain (array-domain x))
+                                       (equal? widths (interval-widths (array-domain x))))
+                                   (equal? (car ctypes) (array-ctype x))
+                                   (array-matrix-view x))))
+                    (if (not view)
+                        (error "CUDA segment arguments must be device arrays of the segment's shape and the same type"
+                               x domain))
+                    (check-live 'cuda-map-segments (array-body x))
+                    (s64vector-set! ints j (array-address x))
+                    (s64vector-set! ints (+ j 1) (list-ref view 2))
+                    (s64vector-set! ints (+ j 2) (list-ref view 3))
+                    (arg-lp (cdr args) (cdr args0) (cdr ctypes) (+ j 3) view)))
+                 ((not (eqv? x (car args0)))
+                  (error "CUDA segment scalars must be the same in each segment"
+                         x (car args0)))
+                 (else
+                  (arg-lp (cdr args) (cdr args0) (cdr ctypes) j dims)))))
+             (else
+              ;; rows and columns as viewed by the arrays, which agree
+              ;; since they have the same widths
+              (let ((view (or dims
+                              (let ((w (vector->list widths)))
+                                (list (if (null? w) 1 (fold * 1 (drop-right w 1)))
+                                      (if (null? w) 1 (last w)))))))
+                (s64vector-set! ints base (car view))
+                (s64vector-set! ints (+ base 1) (cadr view)))
+              (let out-lp ((outs outs) (j j))
+                (when (pair? outs)
+                  (s64vector-set! ints j (array-address (car outs)))
+                  (out-lp (cdr outs) (+ j 1)))))))
+          (lp (cdr ls) (+ base size) (max n max-n) (cons outs res))))
+       (else
+        (let ((k (get-kernel 'segments exprs #f out-ctypes arg-ctypes)))
+          (check-status
+           'cuda-kernel
+           (%cuda-launch-segments k (length segs)
+                                  (min 65535 (quotient (+ max-n 255) 256))
+                                  ints scalars))
+          (reverse res)))))))
+
+;; The device address of the first element of device array a.
+(define (array-address a)
+  (+ (%cuda-buffer-address (array-body a))
+     (* (array-offset a) (storage-elt (array-storage-class a)))))
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;; Matrix multiplication

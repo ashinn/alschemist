@@ -23,6 +23,7 @@
           cuda-storage-class? cuda-array? array->cuda cuda->array
           cuda-free! cuda-synchronize cuda-memory-used cuda-memory-cached
           cuda-map cuda-map! cuda-reduce cuda-reduce-axis
+          cuda-map-segments cuda-segment-array?
           cuda-array-mul cuda-array-mul!)
   ;; Without cuda.so there are just no devices.
   (include-shared-optionally "cuda" "cuda-unavailable.scm")

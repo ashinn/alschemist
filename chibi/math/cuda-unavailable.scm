@@ -25,5 +25,6 @@
   cuda-buffer-freed? cuda-buffer-bytes %cuda-buffer-ref %cuda-buffer-set!
   %cuda-buffer-zero! %cuda-upload-f32 %cuda-download-f32
   %cuda-upload-f64 %cuda-download-f64 %cuda-buffer-copy!
-  %cuda-synchronize %cuda-compile %cuda-launch
+  %cuda-synchronize %cuda-compile %cuda-launch %cuda-launch-segments
+  %cuda-buffer-address
   %cuda-device-sgemm %cuda-device-dgemm)

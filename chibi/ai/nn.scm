@@ -72,26 +72,37 @@
                     " loss: " (dual-value loss))
               (if (<= (abs (dual-value loss)) (loss-epsilon))
                   deflated-weights
-                  (lp (map update
-                           weights
-                           (gradient loss deflated-weights))
+                  (lp (force-updates
+                       (map update weights (gradient loss deflated-weights)))
                       (+ revs 1)))))))))
 
-;; Each update applies proc to lazy views of the arrays, so the array
-;; operations in it are computed together in a single pass (or kernel
-;; on the device), then copied into the weight's storage if needed, so
-;; the weights and optimizer state keep the storage they started with
-;; (e.g. f32).
+;; The updates leave the new weights and optimizer state as lazy
+;; arrays, computed here together, so that on the device the updates
+;; of all the weights are done by a single kernel.
+(define (force-updates states)
+  (define (items state) (if (pair? state) state (list state)))
+  (define (force x)
+    (cond
+     ((and (dual? x) (lazy-array? (dual-value x)))
+      (dual-with-label (as-dual (array-force (dual-value x))) (dual-label x)))
+     ((lazy-array? x) (array-force x))
+     (else x)))
+  (array-force-groups
+   (map (lambda (state) (map dual-value (items state))) states))
+  (map (lambda (state)
+         (if (pair? state) (map force state) (force state)))
+       states))
+
+;; Each update applies proc to lazy views of the arrays, leaving the
+;; result lazy, to be computed by force-updates into the storage of
+;; like, so the weights and optimizer state keep the storage they
+;; started with (e.g. f32).
 (define (update-map like proc . args)
   (let ((like (dual-value like))
-        (res (array-force
-              (apply proc (map (lambda (x) (array-lazy (dual-value x)))
-                               args)))))
-    (if (and (specialized-array? like)
-             (array? res)
-             (not (eq? (array-storage-class res)
-                       (array-storage-class like))))
-        (array-copy res (array-storage-class like))
+        (res (apply proc (map (lambda (x) (array-lazy (dual-value x)))
+                              args))))
+    (if (and (specialized-array? like) (array? res))
+        (array-lazy res (array-storage-class like))
         res)))
 
 (define (naked-i w) w)

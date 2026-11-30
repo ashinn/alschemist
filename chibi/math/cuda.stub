@@ -450,7 +450,7 @@ static cuda_kernel *cuda_compile(const char *src, const char *name) {
  * dimensional domain of the given widths, and reductions also over
  * len elements with stride rstride[i] in operand i. */
 #define CUDA_MAX_DIMS 4
-#define CUDA_MAX_ARGS 8
+#define CUDA_MAX_ARGS 16
 typedef struct {
   const void *p;
   long long off;
@@ -468,35 +468,34 @@ typedef struct {
   long long rstride[CUDA_MAX_ARGS];
 } cuda_params;
 
+/* The device address of buf, or -1 if it's been freed. */
+static int64_t cuda_buffer_address(cuda_buffer *buf) {
+  return buf->ptr ? (int64_t)(uintptr_t)buf->ptr : -1;
+}
+
 /* Launches k with ints holding the number of threads of the single
  * block for a full reduction (or 0 to spread the domain over blocks),
  * the number of dimensions, the (up to CUDA_RAW_DIMS) widths and len,
- * then for the output and each argument its offset and strides, and
- * for the arguments their rstride, and values the scalar arguments.
- * Width 1 dimensions are dropped and dimensions contiguous in every
- * operand merged, to leave at most CUDA_MAX_DIMS. */
+ * then for the output its address, offset and strides, and for each
+ * argument its address (0 for scalars), offset, strides and rstride,
+ * and values the scalar arguments.  Width 1 dimensions are dropped
+ * and dimensions contiguous in every operand merged, to leave at most
+ * CUDA_MAX_DIMS. */
 #define CUDA_RAW_DIMS 8
 #define CUDA_OUT_BASE (3 + CUDA_RAW_DIMS)
-#define CUDA_ARG_BASE (CUDA_OUT_BASE + 1 + CUDA_RAW_DIMS)
-#define CUDA_ARG_INTS (2 + CUDA_RAW_DIMS)
-static int cuda_launch(cuda_kernel *k, cuda_buffer *out,
-                       cuda_buffer *a0, cuda_buffer *a1,
-                       cuda_buffer *a2, cuda_buffer *a3, cuda_buffer *a4,
-                       cuda_buffer *a5, cuda_buffer *a6, cuda_buffer *a7,
-                       int64_t *ints, double *values) {
+#define CUDA_ARG_BASE (CUDA_OUT_BASE + 2 + CUDA_RAW_DIMS)
+#define CUDA_ARG_INTS (3 + CUDA_RAW_DIMS)
+static int cuda_launch(cuda_kernel *k, int64_t *ints, double *values) {
   cuda_params P;
-  cuda_buffer *args[CUDA_MAX_ARGS];
-  const int64_t *strides[1 + CUDA_MAX_ARGS], *width = ints + 2;
+  const int64_t *strides[1 + CUDA_MAX_ARGS], *width = ints + 2, *arg;
   long long rw[CUDA_MAX_DIMS], rs[1 + CUDA_MAX_ARGS][CUDA_MAX_DIMS], n = 1;
   void *kargs[1];
   int i, m, d, nd = 0, ndim = (int)ints[1], reduce = (int)ints[0], blocks;
   CUresult r;
   if (ndim > CUDA_RAW_DIMS) return CUDA_DIMS_STATUS;
-  args[0] = a0; args[1] = a1; args[2] = a2; args[3] = a3;
-  args[4] = a4; args[5] = a5; args[6] = a6; args[7] = a7;
-  strides[0] = ints + CUDA_OUT_BASE + 1;
+  strides[0] = ints + CUDA_OUT_BASE + 2;
   for (i = 0; i < CUDA_MAX_ARGS; i++)
-    strides[i + 1] = ints + CUDA_ARG_BASE + i * CUDA_ARG_INTS + 1;
+    strides[i + 1] = ints + CUDA_ARG_BASE + i * CUDA_ARG_INTS + 2;
   for (d = 0; d < ndim; d++) n *= width[d];
   if (n == 0 && !reduce) return 0;
   /* collapse from the innermost dimension out */
@@ -525,22 +524,47 @@ static int cuda_launch(cuda_kernel *k, cuda_buffer *out,
     for (i = 0; i < CUDA_MAX_ARGS; i++)
       P.a[i].stride[d] = rs[i + 1][nd - 1 - d];
   }
-  CUDA_CHECK_LIVE(out);
-  P.out.p = out->ptr;
-  P.out.off = ints[CUDA_OUT_BASE];
+  if (ints[CUDA_OUT_BASE] == -1) return CUDA_FREED_STATUS;
+  P.out.p = (const void*)(uintptr_t)ints[CUDA_OUT_BASE];
+  P.out.off = ints[CUDA_OUT_BASE + 1];
   for (i = 0; i < CUDA_MAX_ARGS; i++) {
-    if (args[i]) {
-      CUDA_CHECK_LIVE(args[i]);
-      P.a[i].p = args[i]->ptr;
-    }
-    P.a[i].off = ints[CUDA_ARG_BASE + i * CUDA_ARG_INTS];
-    P.rstride[i] = ints[CUDA_ARG_BASE + i * CUDA_ARG_INTS + 1 + CUDA_RAW_DIMS];
+    arg = ints + CUDA_ARG_BASE + i * CUDA_ARG_INTS;
+    if (arg[0] == -1) return CUDA_FREED_STATUS;
+    P.a[i].p = (const void*)(uintptr_t)arg[0];
+    P.a[i].off = arg[1];
+    P.rstride[i] = arg[2 + CUDA_RAW_DIMS];
     P.a[i].value = values[i];
   }
   kargs[0] = &P;
   blocks = reduce ? 1 : (int)(n < 65535LL * 256 ? (n + 255) / 256 : 65535);
   r = cuLaunchKernel(k->f, blocks, 1, 1, reduce ? reduce : 256, 1, 1, 0,
                      NULL, kargs, NULL);
+  return CUDA_DRIVER_STATUS(r);
+}
+
+/* The parameters of segmented kernels, which compute several outputs
+ * from the same expressions over each of nseg segments of arrays of
+ * the same shape.  t holds for each segment its numbers of rows and
+ * columns, the address, row and column strides of each array
+ * argument, and the addresses of the packed outputs, as laid out by
+ * the generated kernel.  The scalar values are shared by all
+ * segments, which are along the y axis of the grid. */
+#define CUDA_SEGMENT_INTS 488
+typedef struct {
+  double value[CUDA_MAX_ARGS];
+  long long t[CUDA_SEGMENT_INTS];
+} cuda_segment_params;
+
+static int cuda_launch_segments(cuda_kernel *k, int nseg, int blocks,
+                                int64_t *ints, double *values) {
+  cuda_segment_params P;
+  void *kargs[1];
+  CUresult r;
+  if (nseg <= 0 || blocks <= 0) return 0;
+  memcpy(P.value, values, sizeof(P.value));
+  memcpy(P.t, ints, sizeof(P.t));
+  kargs[0] = &P;
+  r = cuLaunchKernel(k->f, blocks, nseg, 1, 256, 1, 1, 0, NULL, kargs, NULL);
   return CUDA_DRIVER_STATUS(r);
 }
 
@@ -618,13 +642,10 @@ CUDA_DEFINE_DEVICE_GEMM(cuda_device_dgemm, double, cublasDgemm)
 (define-c (maybe-null cuda_kernel) (%cuda-compile "cuda_compile")
   (string string))
 (define-c string (%cuda-log "cuda_log_get") ())
-(define-c int (%cuda-launch "cuda_launch")
-  (cuda_kernel cuda_buffer
-   (maybe-null cuda_buffer) (maybe-null cuda_buffer)
-   (maybe-null cuda_buffer) (maybe-null cuda_buffer)
-   (maybe-null cuda_buffer) (maybe-null cuda_buffer)
-   (maybe-null cuda_buffer) (maybe-null cuda_buffer)
-   s64vector f64vector))
+(define-c int64_t (%cuda-buffer-address "cuda_buffer_address") (cuda_buffer))
+(define-c int (%cuda-launch "cuda_launch") (cuda_kernel s64vector f64vector))
+(define-c int (%cuda-launch-segments "cuda_launch_segments")
+  (cuda_kernel int int s64vector f64vector))
 (define-c int (%cuda-device-sgemm "cuda_device_sgemm")
   (int int int int int double cuda_buffer int64_t int
    cuda_buffer int64_t int double cuda_buffer int64_t int))

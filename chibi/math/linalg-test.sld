@@ -442,7 +442,26 @@
           (let lp ((i 0) (x la) (y a))
             (if (< i 40)
                 (lp (+ i 1) (array+ (array* x .5) 1) (array+ (array* y .5) 1))
-                (test-array y (values x))))))
+                (test-array y (values x))))
+          ;; computing into a given storage class
+          (let ((res (array-lazy (array+ la 1) f64-storage-class)))
+            (test-assert (lazy-array? res))
+            (test f64-storage-class (array-storage-class (array-force res)))
+            (test-array (array+ a 1) (array-force res)))
+          (test-assert (eq? la (array-lazy la f32-storage-class)))
+          (test f64-storage-class
+              (array-storage-class (array-force (array-lazy a f64-storage-class))))
+          ;; groups, where later arrays are computed from earlier ones
+          (let* ((v (array+ (array* la .5) lb))
+                 (w (array- la (array* v 2)))
+                 (u (array* lb 3))
+                 (res (array-force-groups (list (list w v a) (list u) '()))))
+            (test-array (array- a (array* (array+ (array* a .5) b) 2)) (caar res))
+            (test-array (array+ (array* a .5) b) (cadr (car res)))
+            (test-assert (eq? a (car (cddr (car res)))))
+            (test-array (array* b 3) (car (cadr res)))
+            (test '() (car (cddr res)))
+            (test-assert (eq? (cadr (car res)) (array-force v))))))
       (test-end))))
 
 ;; Local Variables:
