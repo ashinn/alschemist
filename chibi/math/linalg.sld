@@ -3,7 +3,7 @@
 
 (define-library (chibi math linalg)
   (import (scheme base) (scheme inexact) (scheme list) (scheme write)
-          (srfi 33) (srfi 229) (srfi 231)
+          (srfi 33) (srfi 69) (srfi 229) (srfi 231)
           (chibi assert) (chibi optional))
   (export array= array-append array-stack identity-array
           array-to-origin array-transpose array-first

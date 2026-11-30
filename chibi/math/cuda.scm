@@ -52,9 +52,8 @@
        ((and (number? init) (zero? init))
         (check-status 'make-cuda-buffer (%cuda-buffer-zero! buf 0 (* n elt))))
        (else
-        (run-kernel 'map "x0" #f
-                    (vector buf (elt->ctype elt) 0 '(1) 0)
-                    (list init) (list n) 0)))
+        (run-kernel 'map "x0" #f (vector buf (elt->ctype elt) 0 '(1))
+                    (list init) (list n) #f)))
       buf)))
 
 (define (elt->ctype elt) (if (= elt 8) "double" "float"))
@@ -366,90 +365,106 @@
           (hash-table-set! kernel-cache key k)
           k))))
 
-;; Drops width-1 dimensions and merges adjacent dimensions which are
-;; contiguous in every operand, returning the remaining widths and
-;; the strides of each operand for them.
-(define (collapse-dims widths strides-list)
-  (let lp ((ws (reverse widths))
-           (ss (map reverse strides-list))
-           (res-w '())
-           (res-s (map (lambda (s) '()) strides-list)))
-    (cond
-     ((null? ws)
-      (values res-w res-s))
-     ((= 1 (car ws))
-      (lp (cdr ws) (map cdr ss) res-w res-s))
-     ((and (pair? res-w)
-           (every (lambda (s rs) (= (car s) (* (car rs) (car res-w))))
-                  ss res-s))
-      (lp (cdr ws) (map cdr ss) (cons (* (car ws) (car res-w)) (cdr res-w))
-          res-s))
-     (else
-      (lp (cdr ws) (map cdr ss) (cons (car ws) res-w)
-          (map (lambda (s rs) (cons (car s) rs)) ss res-s))))))
-
-(define (pad-dims ls)
-  (append ls (make-list (- max-dims (length ls)) 0)))
-
+;; The kernel parameters are packed into an s64vector as cuda_launch
+;; in cuda.stub expects: the reduction threads, the number of
+;; dimensions, raw-dims widths and len, then the output's offset and
+;; strides, then for each argument its offset, strides and rstride.
+;; cuda_launch drops width-1 dimensions and merges contiguous ones to
+;; leave at most max-dims.
+(define raw-dims 8)
+(define out-base (+ 3 raw-dims))
+(define arg-base (+ out-base 1 raw-dims))
+(define arg-ints (+ 2 raw-dims))
 (define reduce-threads 512)
 
-;; Operands are vectors of a buffer, its C type, offset, strides over
-;; the iteration widths, and stride along the reduced axis, or
-;; numbers for scalars.
-(define (run-kernel kind expr reduction out args widths len)
+;; Stores the offset of x into ints at base, and its strides
+;; broadcast to widths after it, returning the stride along axis
+;; instead of storing it.  x is a device array, or a vector of a
+;; buffer, its C type, offset and list of strides.
+(define (put-operand! ints base x widths axis)
+  (cond
+   ((vector? x)
+    (s64vector-set! ints base (vector-ref x 2))
+    (let lp ((ls (vector-ref x 3)) (k (+ base 1)))
+      (when (pair? ls)
+        (s64vector-set! ints k (car ls))
+        (lp (cdr ls) (+ k 1))))
+    0)
+   (else
+    (let* ((domain (array-domain x))
+           (coeffs (array-coeffs x))
+           (skip (- (length widths) (array-dimension x))))
+      (if (negative? skip)
+          (error "array has more dimensions than the broadcast domain"
+                 (interval-widths domain) widths))
+      (s64vector-set! ints base (array-offset x))
+      (let lp ((k 0) (ws widths) (rstride 0))
+        (if (null? ws)
+            rstride
+            (let* ((j (- k skip))
+                   (w (if (negative? j) 1 (interval-width domain j)))
+                   (stride
+                    (cond
+                     ((= w (car ws))
+                      (if (negative? j) 0 (vector-ref coeffs (+ j 1))))
+                     ((= w 1) 0)
+                     (else
+                      (error "can't broadcast array to widths"
+                             (interval-widths domain) widths)))))
+              (cond
+               ((eqv? k axis)
+                (lp (+ k 1) (cdr ws) stride))
+               (else
+                (s64vector-set! ints (+ base 1 k) stride)
+                (lp (+ k 1) (cdr ws) rstride))))))))))
+
+;; Runs the kernel for expr over the args, device arrays and real
+;; numbers broadcast to widths, storing into out, a device array or
+;; vector as for put-operand!.  For a reduce-axis kernel the axis of
+;; widths is iterated within each thread, and out has width 1 there.
+(define (run-kernel kind expr reduction out args widths axis)
   (if (> (length args) max-args)
       (error "too many arguments for a CUDA kernel" (length args)))
-  (let* ((arrays (filter vector? args))
-         (args (append args (make-list (- max-args (length args)) 0.))))
-    (call-with-values
-        (lambda ()
-          (collapse-dims widths
-                         (map (lambda (x) (vector-ref x 3)) (cons out arrays))))
-      (lambda (ws strides-list)
-        (if (> (length ws) max-dims)
-            (error "too many dimensions for a CUDA kernel" widths))
-        (let ((n (fold * 1 ws)))
-          (when (or (positive? n) (eq? kind 'reduce))
-            (let* ((ints (make-s64vector (+ 12 (* 6 max-args)) 0))
-                   (scalars (make-f64vector max-args 0.))
-                   (j 0)
-                   (put! (lambda (x) (s64vector-set! ints j x) (set! j (+ j 1)))))
-              (put! n)
-              (put! (length ws))
-              (for-each put! (pad-dims ws))
-              (put! len)
-              (put! (vector-ref out 2))
-              (for-each put! (pad-dims (car strides-list)))
-              (let lp ((ls args) (strides (cdr strides-list)) (i 0))
-                (when (pair? ls)
-                  (cond
-                   ((vector? (car ls))
-                    (put! (vector-ref (car ls) 2))
-                    (for-each put! (pad-dims (car strides)))
-                    (put! (vector-ref (car ls) 4))
-                    (lp (cdr ls) (cdr strides) (+ i 1)))
-                   (else
-                    (let ((x (car ls)))
-                      (if (not (real? x))
-                          (error "CUDA arguments must be real" x))
-                      (f64vector-set! scalars i (inexact x)))
-                    (for-each put! (make-list 6 0))
-                    (lp (cdr ls) strides (+ i 1))))))
-              (let ((k (get-kernel kind expr reduction (vector-ref out 1)
-                                   (map (lambda (x)
-                                          (and (vector? x) (vector-ref x 1)))
-                                        args)))
-                    (bufs (map (lambda (x) (and (vector? x) (vector-ref x 0)))
-                               args)))
-                (check-status
-                 'cuda-kernel
-                 (apply %cuda-launch k
-                        (if (eq? kind 'reduce)
-                            1
-                            (min 65535 (quotient (+ n 255) 256)))
-                        (if (eq? kind 'reduce) reduce-threads 256)
-                        (vector-ref out 0)
-                        (append bufs (list ints scalars))))))))))))
+  (if (> (length widths) raw-dims)
+      (error "too many dimensions for a CUDA kernel" widths))
+  (let ((ints (make-s64vector (+ arg-base (* arg-ints max-args)) 0))
+        (scalars (make-f64vector max-args 0.)))
+    (s64vector-set! ints 0 (if (eq? kind 'reduce) reduce-threads 0))
+    (s64vector-set! ints 1 (length widths))
+    (let lp ((ws widths) (k 0))
+      (when (pair? ws)
+        (s64vector-set! ints (+ 2 k) (if (eqv? k axis) 1 (car ws)))
+        (lp (cdr ws) (+ k 1))))
+    (if axis
+        (s64vector-set! ints (+ 2 raw-dims) (list-ref widths axis)))
+    (put-operand! ints out-base out widths axis)
+    (let lp ((ls args) (i 0) (bufs '()) (ctypes '()))
+      (cond
+       ((pair? ls)
+        (let ((x (car ls))
+              (base (+ arg-base (* i arg-ints))))
+          (cond
+           ((array? x)
+            (s64vector-set! ints (+ base 1 raw-dims)
+                            (put-operand! ints base x widths axis))
+            (lp (cdr ls) (+ i 1)
+                (cons (array-body x) bufs) (cons (array-ctype x) ctypes)))
+           ((real? x)
+            (f64vector-set! scalars i (inexact x))
+            (lp (cdr ls) (+ i 1) (cons #f bufs) (cons #f ctypes)))
+           (else
+            (error "CUDA arguments must be real" x)))))
+       ((< i max-args)
+        (lp ls (+ i 1) (cons #f bufs) (cons #f ctypes)))
+       (else
+        (let ((k (get-kernel kind expr reduction
+                             (if (vector? out) (vector-ref out 1) (array-ctype out))
+                             (reverse ctypes))))
+          (check-status
+           'cuda-kernel
+           (apply %cuda-launch k
+                  (if (vector? out) (vector-ref out 0) (array-body out))
+                  (append (reverse bufs) (list ints scalars))))))))))
 
 ;; The broadcast widths of the arrays among args, right aligned as
 ;; in numpy.
@@ -473,36 +488,9 @@
         '()
         args))
 
-;; The strides of device array a broadcast to widths.
-(define (broadcast-strides a widths)
-  (let* ((domain (array-domain a))
-         (dim (array-dimension a))
-         (coeffs (array-coeffs a))
-         (skip (- (length widths) dim)))
-    (if (negative? skip)
-        (error "array has more dimensions than the broadcast domain"
-               (interval-widths domain) widths))
-    (let lp ((k 0) (ws widths) (res '()))
-      (if (null? ws)
-          (reverse res)
-          (let ((j (- k skip)))
-            (lp (+ k 1)
-                (cdr ws)
-                (cons (cond
-                       ((negative? j) 0)
-                       ((= (interval-width domain j) (car ws))
-                        (vector-ref coeffs (+ j 1)))
-                       ((= (interval-width domain j) 1) 0)
-                       (else
-                        (error "can't broadcast array to widths"
-                               (interval-widths domain) widths)))
-                      res)))))))
-
-;; Calls (proc operands) with args as kernel operands broadcast to
-;; widths, uploading host arrays into storage temporarily.  For a
-;; reduction over axis, that axis of the widths is iterated with the
-;; operands' rstride instead.
-(define (call-with-operands args widths storage axis proc)
+;; Calls (proc operands) with args as kernel operands, uploading host
+;; arrays into storage temporarily.
+(define (call-with-operands args storage proc)
   (let* ((temps '())
          (operands
           (map (lambda (x)
@@ -514,12 +502,7 @@
                                   (set! temps (cons a temps))
                                   a))))
                      (check-live 'cuda-kernel (array-body a))
-                     (let ((strides (broadcast-strides a widths)))
-                       (vector (array-body a) (array-ctype a) (array-offset a)
-                               (if axis
-                                   (list-set strides axis 0)
-                                   strides)
-                               (if axis (list-ref strides axis) 0)))))
+                     a))
                   ((real? x) x)
                   (else (error "CUDA arguments must be real numbers or arrays"
                                x))))
@@ -534,10 +517,6 @@
         (cons x (cdr ls))
         (cons (car ls) (lp (cdr ls) (- i 1))))))
 
-(define (array-operand a widths)
-  (vector (array-body a) (array-ctype a) (array-offset a)
-          (broadcast-strides a widths) 0))
-
 ;;> Stores into each element of the device array \var{out} the value
 ;;> of the CUDA C++ expression \var{expr} applied to the
 ;;> corresponding elements of \var{args}, which are referred to as
@@ -551,9 +530,9 @@
   (check-live 'cuda-map! (array-body out))
   (let ((widths (domain-widths (array-domain out))))
     (call-with-operands
-     args widths (array-storage-class out) #f
+     args (array-storage-class out)
      (lambda (operands)
-       (run-kernel 'map expr #f (array-operand out widths) operands widths 0)))
+       (run-kernel 'map expr #f out operands widths #f)))
     out))
 
 ;;> As \scheme{cuda-map!}, but returns a new device array over the
@@ -563,9 +542,20 @@
   (check-args-live 'cuda-map args)
   (let ((storage (cuda-result-storage args)))
     (apply cuda-map! expr
-           (make-cuda-array (make-interval (list->vector (broadcast-widths args)))
+           (make-cuda-array (widths->domain (broadcast-widths args) args)
                             storage)
            args)))
+
+;; A zero-based domain with the given widths, reusing the domain of
+;; the first array among args if it is one, since making intervals is
+;; relatively slow.
+(define (widths->domain widths args)
+  (let ((a (find array? args)))
+    (if (and a
+             (equal? widths (domain-widths (array-domain a)))
+             (every zero? (interval-lower-bounds->list (array-domain a))))
+        (array-domain a)
+        (make-interval (list->vector widths)))))
 
 ;;> Reduces the values of \var{expr} over the elements of the
 ;;> broadcast \var{args} as in \scheme{cuda-map}, where \var{kind} is
@@ -577,10 +567,10 @@
   (let ((widths (broadcast-widths args))
         (out (cuda-alloc 8)))
     (call-with-operands
-     args widths (cuda-result-storage args) #f
+     args (cuda-result-storage args)
      (lambda (operands)
-       (run-kernel 'reduce expr kind (vector out "double" 0 (map (lambda (w) 0) widths) 0)
-                   operands widths 0)))
+       (run-kernel 'reduce expr kind (vector out "double" 0 '())
+                   operands widths #f)))
     (let ((res (%cuda-buffer-ref out 8 0)))
       (%cuda-buffer-free! out)
       res)))
@@ -592,15 +582,13 @@
   (assert (assq kind reductions))
   (check-args-live 'cuda-reduce-axis args)
   (let* ((widths (broadcast-widths args))
-         (len (list-ref widths axis))
          (out-widths (list-set widths axis 1))
          (storage (cuda-result-storage args))
          (out (make-cuda-array (make-interval (list->vector out-widths)) storage)))
     (call-with-operands
-     args widths storage axis
+     args storage
      (lambda (operands)
-       (run-kernel 'reduce-axis expr kind (array-operand out out-widths)
-                   operands out-widths len)))
+       (run-kernel 'reduce-axis expr kind out operands widths axis)))
     out))
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;

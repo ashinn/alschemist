@@ -748,39 +748,48 @@
   (cond ((lazy-array-info x) => lazy-array-info-ops) (else 0)))
 
 ;; Returns a lazy array applying op to args, at least one of which is
-;; an array.
+;; an array.  This is done for every operation on lazy arrays, so
+;; counts the slots and ops and checks the domains in a single pass.
 (define (make-lazy-array op args)
-  (let* ((args (if (or (> (fold + 0 (map lazy-arg-slots args))
-                          max-lazy-slots)
-                       (> (fold + 1 (map lazy-arg-ops args)) max-lazy-ops))
-                   (map array-force args)
-                   args))
-         (arrays (filter array? args))
-         (domain (cond
-                  ((eq? op values)
-                   (array-domain (car args)))
-                  ((let ((domain (array-domain (car arrays))))
-                     (and (every (lambda (a) (equal? domain (array-domain a)))
-                                 (cdr arrays))
-                          (every zero? (interval-lower-bounds->list domain))
-                          domain)))
-                  (else
-                   (list-of-arrays->broadcast-domain arrays))))
-         (args (if (eq? op values)
-                   args
-                   (map (lambda (x)
-                          (if (and (array? x)
-                                   (not (equal? (array-domain x) domain)))
-                              (array-broadcast x domain)
-                              x))
-                        args)))
-         (info (make-lazy-array-info
-                op args domain
-                (widest-storage-class
-                 (if (eq? op expt) (list (car args)) args))
-                (fold + 0 (map lazy-arg-slots args))
-                (fold + 1 (map lazy-arg-ops args))
-                #f)))
+  (let lp ((ls args) (slots 0) (ops 1) (domain #f) (same? #t))
+    (if (pair? ls)
+        (let ((x (car ls)))
+          (cond
+           ((not (array? x))
+            (lp (cdr ls) (+ slots 1) ops domain same?))
+           (else
+            (let ((d (array-domain x)))
+              (lp (cdr ls)
+                  (+ slots (lazy-arg-slots x))
+                  (+ ops (lazy-arg-ops x))
+                  (or domain d)
+                  (and same? (or (not domain) (eq? d domain)
+                                 (equal? d domain))))))))
+        (cond
+         ((or (> slots max-lazy-slots) (> ops max-lazy-ops))
+          (make-lazy-array op (map array-force args)))
+         ((or (eq? op values)
+              (and same?
+                   (every zero? (interval-lower-bounds->list domain))))
+          (%make-lazy-array op args domain slots ops))
+         (else
+          (let* ((domain (list-of-arrays->broadcast-domain
+                          (filter array? args)))
+                 (args (map (lambda (x)
+                              (if (and (array? x)
+                                       (not (equal? (array-domain x) domain)))
+                                  (array-broadcast x domain)
+                                  x))
+                            args)))
+            (%make-lazy-array op args domain
+                              (fold + 0 (map lazy-arg-slots args))
+                              (fold + 1 (map lazy-arg-ops args)))))))))
+
+(define (%make-lazy-array op args domain slots ops)
+  (let ((info (make-lazy-array-info
+               op args domain
+               (widest-storage-class (if (eq? op expt) (list (car args)) args))
+               slots ops #f)))
     (make-array domain (lazy-getter info))))
 
 ;; Combines args with the binary op from the left, or applies the
@@ -930,6 +939,45 @@
       (else (call "pow" #t))))
    (else (error "unknown lazy op" op))))
 
+;; The ops of lazy arrays, identified in shapes by their index here.
+(define lazy-ops (vector values + - * / min max exp log step expt))
+
+(define (lazy-op-code op)
+  (let lp ((i 0))
+    (cond ((= i (vector-length lazy-ops)) (error "unknown lazy op" op))
+          ((eq? op (vector-ref lazy-ops i)) i)
+          (else (lp (+ i 1))))))
+
+(define expt-code (lazy-op-code expt))
+
+;; The C++ expression for the shape of a lazy array from lazy-render:
+;; the index i of operand xi, or a list of the code of an op and the
+;; shapes of its arguments, with for expt the exponent itself (or #f
+;; if not a number) between them, since it's specialized on.
+(define (lazy-shape->expr shape)
+  (cond
+   ((not (pair? shape))
+    (string-append "x" (number->string shape)))
+   ((eqv? expt-code (car shape))
+    (lazy-device-expr expt
+                      (list (lazy-shape->expr (cadr shape))
+                            (lazy-shape->expr (cadr (cddr shape))))
+                      (list #f (car (cddr shape)))))
+   (else
+    (lazy-device-expr (vector-ref lazy-ops (car shape))
+                      (map lazy-shape->expr (cdr shape))
+                      (cdr shape)))))
+
+;; The expressions are only built once for each shape, which is
+;; the same on every pass through e.g. a training loop.
+(define lazy-expr-cache (make-hash-table equal?))
+
+(define (lazy-shape-expr shape)
+  (or (hash-table-ref/default lazy-expr-cache shape #f)
+      (let ((expr (lazy-shape->expr shape)))
+        (hash-table-set! lazy-expr-cache shape expr)
+        expr)))
+
 ;; Renders the arrays and numbers xs, lazy or not, as C++ expressions
 ;; over kernel operands x0 ..., returning the list of expressions and
 ;; the list of operands, which are the specialized arrays they read
@@ -937,33 +985,40 @@
 ;; result, and other generalized arrays are copied to the host first.
 (define (lazy-render xs)
   (let ((slots '())
-        (n 0)
-        (host-storage (if (eq? (widest-storage-class xs) cuda-f64-storage-class)
-                          f64-storage-class
-                          f32-storage-class)))
+        (n 0))
     (define (slot! x)
       (cond
        ((and (array? x) (assq x slots)) => cdr)
        (else
-        (let ((name (string-append "x" (number->string n))))
-          (set! slots (cons (cons x name) slots))
+        (let ((i n))
+          (set! slots (cons (cons x i) slots))
           (set! n (+ n 1))
-          name))))
+          i))))
     (define (render x)
       (let ((info (lazy-array-info x)))
         (cond
          ((and info (lazy-array-info-result info)) => slot!)
          (info
-          (let ((args (lazy-array-info-args info)))
-            (lazy-device-expr (lazy-array-info-op info) (map render args) args)))
+          (let ((op (lazy-array-info-op info))
+                (args (lazy-array-info-args info)))
+            (if (eq? op expt)
+                (let ((base (render (car args))))
+                  (list expt-code base
+                        (and (number? (cadr args)) (cadr args))
+                        (render (cadr args))))
+                (cons (lazy-op-code op) (map render args)))))
          ((and (array? x) (not (specialized-array? x)))
-          (slot! (array-copy x host-storage)))
+          (slot! (array-copy x (if (eq? (widest-storage-class xs)
+                                        cuda-f64-storage-class)
+                                   f64-storage-class
+                                   f32-storage-class))))
          (else
           (slot! x)))))
-    (let ((exprs (map render xs)))
+    (let ((shapes (map render xs)))
       (if (and (> n max-kernel-operands) (any lazy-array? xs))
           (lazy-render (map array-force xs))
-          (values exprs (reverse (map car slots)))))))
+          (values (map lazy-shape-expr shapes)
+                  (reverse (map car slots)))))))
 
 ;; The most operands a kernel takes.
 (define max-kernel-operands 8)

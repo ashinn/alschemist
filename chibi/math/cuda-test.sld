@@ -130,7 +130,20 @@
             (cuda-map! "x0 - x1" (array-transpose out) (array-transpose d) 1)
             (test '((0. 1. 2.) (3. 4. 5.)) (host out)))
           (test-error (cuda-map "x0 + x1" d (f32 '(1 2))))
-          (test-error (cuda-map "not valid C++" d)))
+          (test-error (cuda-map "not valid C++" d))
+          ;; more than 4 dimensions, as long as they collapse to 4
+          (let ((a5 (array->cuda
+                     (array-copy
+                      (make-array (make-interval '#(2 2 2 2 2))
+                                  (lambda (i j k l m)
+                                    (+ (* 16 i) (* 8 j) (* 4 k) (* 2 l) m)))
+                      f32-storage-class))))
+            (test 528. (cuda-reduce 'sum "x0 + 1" a5))
+            (test 496. (cuda-reduce 'sum "x0"
+                                    (array-permute a5 '#(1 0 2 3 4))))
+            (test 32. (array-ref (cuda-map "x0 * x1" (array-permute a5 '#(1 0 2 3 4)) 2)
+                                 0 1 0 0 0))
+            (test-error (cuda-map "x0" (array-permute a5 '#(4 3 2 1 0))))))
         (test-group "reduce"
           (test 21. (cuda-reduce 'sum "x0" d))
           (test 6. (cuda-reduce 'max "x0" d))
@@ -268,6 +281,9 @@
               (lambda (a b) (array-log (array-square b)))
               (lambda (a b) (array-sqrt (array-square a)))
               (lambda (a b) (array-expt (array+ b 2.) 3))
+              ;; the same shape with exponents rendered differently
+              (lambda (a b) (array-expt (array+ b 2.) 2))
+              (lambda (a b) (array-expt (array+ b 2.) .5))
               (lambda (a b) (array-step a))
               (lambda (a b) (array+ row a))
               (lambda (a b) (array- a (array/ (array* .1 b)
