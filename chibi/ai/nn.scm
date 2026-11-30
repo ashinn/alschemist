@@ -363,18 +363,34 @@
 ;;> \var{seq-len} rows each, and the weights are the query, key and
 ;;> value projections.
 (define (self-attention seq-len)
-  (lambda (t)
-    (lambda (weights)
-      (let* ((t (as-dual t))
-             (domain (array-domain (dual-value t)))
-             (n (interval-width domain 0))
-             (d (interval-width domain 1))
-             (q (.@ t (.transpose (first weights))))
-             (k (.@ t (.transpose (second weights))))
-             (v (.@ t (.transpose (third weights))))
-             (scores (.+ (.* (.@ q (.transpose k)) (/ 1. (sqrt d)))
-                         (const (attention-mask n seq-len)))))
-        (.+ t (.@ (softmax scores) v))))))
+  ;; The mask only depends on the number of rows, so is built once for
+  ;; each number of rows and storage class of the input (on the device
+  ;; for device inputs) rather than on every forward pass.
+  (let ((masks '()))
+    (define (mask n like)
+      (let ((storage (if (specialized-array? like)
+                         (array-storage-class like)
+                         generic-storage-class)))
+        (cond
+         ((find (lambda (x) (and (= n (car x)) (eq? storage (cadr x)))) masks)
+          => (lambda (x) (car (cddr x))))
+         (else
+          (let ((res (array+! (zeros (make-interval (vector n n)) storage)
+                              (attention-mask n seq-len))))
+            (set! masks (cons (list n storage res) masks))
+            res)))))
+    (lambda (t)
+      (lambda (weights)
+        (let* ((t (as-dual t))
+               (domain (array-domain (dual-value t)))
+               (n (interval-width domain 0))
+               (d (interval-width domain 1))
+               (q (.@ t (.transpose (first weights))))
+               (k (.@ t (.transpose (second weights))))
+               (v (.@ t (.transpose (third weights))))
+               (scores (.+ (.* (.@ q (.transpose k)) (/ 1. (sqrt d)))
+                           (const (mask n (dual-value t))))))
+          (.+ t (.@ (softmax scores) v)))))))
 
 ;;> A position-wise two-layer network with a residual connection.
 (define (feed-forward t)
