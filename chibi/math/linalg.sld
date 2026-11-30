@@ -3,7 +3,7 @@
 
 (define-library (chibi math linalg)
   (import (scheme base) (scheme inexact) (scheme list) (scheme write)
-          (srfi 33) (srfi 231)
+          (srfi 33) (srfi 229) (srfi 231)
           (chibi assert) (chibi optional))
   (export array= array-append array-stack identity-array
           array-to-origin array-transpose array-first
@@ -20,6 +20,7 @@
           array-min! array-max! array-min array-max
           array-rectify array-step array-dot array-convolve
           device-array? array-free!
+          array-lazy array-force lazy-array? lazy-array-expression
           array-sum array-1norm array-2norm
           array-inf-norm array-norm array-max-norm
           array-mean array-rows array-columns
@@ -27,7 +28,7 @@
           array-select array-select/copy
           array-diag array-sum-axis array-sum-axis/squeeze array-max-axis
           array-sum-rows array-normalize-rows
-          array-of zeros ones
+          array-of zeros ones step
           write-array pretty-print-array
           storage-class-fit widest-storage-class)
   ;; old names for backwards compatibility
@@ -64,7 +65,9 @@
     ;;> Returns true iff \var{a} is an array on a device such as a GPU,
     ;;> where computations should be done with whole-array operations
     ;;> rather than \scheme{array-map}.
-    (define (device-array? a) (cuda-array? a))
+    (define (device-array? a)
+      (or (cuda-array? a)
+          (and (lazy-array? a) (device-storage? (array-storage a)))))
     ;;> Frees the device memory of \var{a} if it's a device array,
     ;;> without waiting for it to be garbage collected, after which it
     ;;> and any arrays sharing its memory can't be used.  Does nothing

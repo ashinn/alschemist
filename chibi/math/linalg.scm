@@ -24,7 +24,9 @@
     (let ((perm (list->vector (iota (array-dimension a)))))
       (vector-set! perm dim1 dim2)
       (vector-set! perm dim2 dim1)
-      (array-permute a perm))))
+      (if (lazy-array? a)
+          (lazy-rebuild a (lambda (leaf) (array-permute leaf perm)))
+          (array-permute a perm)))))
 
 ;;> Returns true iff all arrays have the same domain, and all elements
 ;;> in the same indexes are \code{=}.
@@ -45,8 +47,7 @@
   (let* ((domain (if (array? a) (array-domain a) a))
          (storage
           (cond ((pair? o) (car o))
-                ((and (array? a) (specialized-array? a))
-                 (array-storage-class a))
+                ((and (array? a) (array-storage a)))
                 (else generic-storage-class)))
          (val (+ init (or (storage-class-default storage) 0))))
     (make-specialized-array domain storage val)))
@@ -340,20 +341,24 @@
               (array-mul2/device (mul i split) (mul (+ split 1) j)))))))))
 
 (define (array-mul2/device a b)
-  (if (or (cuda-array? a) (cuda-array? b))
-      (cuda-array-mul a b)
-      (array-mul2 a b)))
+  (let ((a (array-force a))
+        (b (array-force b)))
+    (if (or (cuda-array? a) (cuda-array? b))
+        (cuda-array-mul a b)
+        (array-mul2 a b))))
 
 ;;> Sets \var{c} to \var{alpha} \var{a} \var{b} + \var{beta} \var{c},
 ;;> where \var{alpha} defaults to 1 and \var{beta} to 0, and returns
 ;;> \var{c}.
 (define (array-mul! c a b . o)
-  (if (cuda-array? c)
-      (apply cuda-array-mul! c a b o)
-      (apply host-array-mul! c
-             (if (cuda-array? a) (cuda->array a) a)
-             (if (cuda-array? b) (cuda->array b) b)
-             o)))
+  (let ((a (array-force a))
+        (b (array-force b)))
+    (if (cuda-array? c)
+        (apply cuda-array-mul! c a b o)
+        (apply host-array-mul! c
+               (if (cuda-array? a) (cuda->array a) a)
+               (if (cuda-array? b) (cuda->array b) b)
+               o))))
 
 ;;> Returns \var{a} multiplied by itself \var{pow} times.
 (define (array-mul-expt a pow)
@@ -399,6 +404,8 @@
     (array-broadcast (list*->array 0 array) new-domain))
    ((equal? (array-domain array) new-domain)
     array)
+   ((lazy-array? array)
+    (lazy-rebuild array (lambda (leaf) (array-broadcast leaf new-domain))))
    (else
     (let* ((domain (array-domain array))
            (array-dim (interval-dimension domain))
@@ -442,7 +449,8 @@
 
 (define (array-squeeze a . o)
   ;; TODO: Just reshape where applicable.
-  (let ((pred (if (pair? o)
+  (let ((a (array-force a))
+        (pred (if (pair? o)
                   (cond
                    ((procedure? (car o)) (car o))
                    ((integer? (car o)) (lambda (i) (= i (car o))))
@@ -464,8 +472,10 @@
 ;; arrays a and b, which applies op to all of the corresponding
 ;; elements, (op a_i a_j), and stores the result in a, broadcasting
 ;; where needed.  fast-path is attempted first, and the result of
-;; that is used instead if not #f.  If a is on the device, the C++
-;; expression device-expr of x0 (from a) and x1 (b) is used instead.
+;; that is used instead if not #f.  If a is on the device, device-expr
+;; builds the C++ expression combining the expressions for a and b.
+;; A lazy b is computed as it's stored, unless it reads a's elements
+;; through another view, which could be overwritten first.
 ;; Note because the result is stored in a, a must already be of the
 ;; appropriate size, i.e. we only broadcast b dimensions into a, not
 ;; vice versa.
@@ -478,9 +488,17 @@
            (host-elementwise-binary-op op fast-path a b))
          (lambda (a b)
            (assert (mutable-array? a))
-           (if (cuda-array? a)
-               (cuda-map! device-expr a a b)
-               (host a (if (cuda-array? b) (cuda->array b) b)))))))))
+           (let ((b (if (lazy-aliases? b a) (lazy-force-copy b) b)))
+             (cond
+              ((cuda-array? a)
+               (call-with-values (lambda () (lazy-render (list a b)))
+                 (lambda (exprs args)
+                   (apply cuda-map! (device-expr (car exprs) (cadr exprs))
+                          a args))))
+              ((device-array? b)
+               (host a (cuda->array (array-force b))))
+              (else
+               (host a b))))))))))
 
 (define-syntax host-elementwise-binary-op
   (syntax-rules ()
@@ -522,15 +540,23 @@
                    (array-domain a))
                   a))))))))
 
-(define-array-elementwise-binary-op array+! + fast-array+! "x0 + x1")
-(define-array-elementwise-binary-op array-! - fast-array-! "x0 - x1")
-(define-array-elementwise-binary-op array*! * fast-array*! "x0 * x1")
-(define-array-elementwise-binary-op array/! / fast-array/! "x0 / x1")
+(define (device-infix-expr op)
+  (lambda (a b) (string-append a " " op " " b)))
+(define (device-call-expr fn)
+  (lambda (a b) (string-append fn "(" a ", " b ")")))
 
+(define-array-elementwise-binary-op array+! + fast-array+!
+  (device-infix-expr "+"))
+(define-array-elementwise-binary-op array-! - fast-array-!
+  (device-infix-expr "-"))
+(define-array-elementwise-binary-op array*! * fast-array*!
+  (device-infix-expr "*"))
+(define-array-elementwise-binary-op array/! / fast-array/!
+  (device-infix-expr "/"))
 (define-array-elementwise-binary-op array-min! min (lambda (a b) #f)
-  "fmin(x0, x1)")
+  (device-call-expr "fmin"))
 (define-array-elementwise-binary-op array-max! max (lambda (a b) #f)
-  "fmax(x0, x1)")
+  (device-call-expr "fmax"))
 
 ;;> Elementwise in-place array operations.  Applies the operator to
 ;;> each corresponding element of both arrays, and stores the result
@@ -633,48 +659,356 @@
             generic-storage-class))))
 
 ;; Chooses a storage class capable of holding the elements of all of
-;; the arrays.
+;; the arrays (and numbers).  Computing with any device array is done
+;; on the device, in double precision only if a device array is.
 (define (widest-storage-class arrays)
-  (cond
-   ((null? arrays) generic-storage-class)
-   ;; Computing with any device array is done on the device, in
-   ;; double precision only if a device array is.
-   ((any cuda-array? arrays)
-    (if (any (lambda (a) (and (cuda-array? a)
-                              (eq? (array-storage-class a)
-                                   cuda-f64-storage-class)))
-             arrays)
-        cuda-f64-storage-class
-        cuda-f32-storage-class))
-   ((and (array? (car arrays)) (not (specialized-array? (car arrays))))
-    generic-storage-class)
-   (else
-    (let lp ((ls (cdr arrays))
-             (storage ((if (array? (car arrays))
-                           array-storage-class
-                           scalar-storage-class)
-                       (car arrays))))
-      (cond
-       ((null? ls) storage)
-       ((not (array? (car ls)))
-        (lp (cdr ls)
-            (storage-class-fit storage (scalar-storage-class (car ls)))))
-       ((not (specialized-array? (car ls))) generic-storage-class)
-       (else
-        (let ((storage (storage-class-fit storage
-                                          (array-storage-class (car ls)))))
-          (if (eq? storage generic-storage-class)
-              storage
-              (lp (cdr ls) storage)))))))))
+  (let ((storages (map element-storage arrays)))
+    (cond
+     ((null? storages)
+      generic-storage-class)
+     ((any device-storage? storages)
+      (if (memq cuda-f64-storage-class storages)
+          cuda-f64-storage-class
+          cuda-f32-storage-class))
+     (else
+      (let lp ((ls (cdr storages)) (storage (car storages)))
+        (if (or (null? ls) (eq? storage generic-storage-class))
+            storage
+            (lp (cdr ls) (storage-class-fit storage (car ls)))))))))
 
 (define (list-of-arrays->broadcast-dest arrays)
   (let ((domain (list-of-arrays->broadcast-domain arrays))
         (storage (widest-storage-class arrays)))
     (zeros domain storage)))
 
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; lazy arrays
+
+;; A lazy array is a generalized array whose getter is tagged (with
+;; SRFI 229) with a Lazy-Array-Info record of how it's computed.  To
+;; code that doesn't know about the tag it's an ordinary array whose
+;; getter computes each element on demand, but array-force and the
+;; operations here can inspect the expression and compute it in a
+;; single pass on the host, or a single kernel on the device.
+
+(define-record-type Lazy-Array-Info
+  (make-lazy-array-info op args domain storage slots ops result)
+  lazy-array-info?
+  (op lazy-array-info-op)
+  (args lazy-array-info-args)
+  (domain lazy-array-info-domain)
+  ;; the storage class to compute into
+  (storage lazy-array-info-storage)
+  ;; the number of kernel operands and operations, counting repeats
+  (slots lazy-array-info-slots)
+  (ops lazy-array-info-ops)
+  ;; the computed array, once forced
+  (result lazy-array-info-result lazy-array-info-result-set!))
+
+;; Larger expressions have their lazy arguments computed first, which
+;; bounds the operands of a kernel, and the work repeated when a lazy
+;; array is used more than once.
+(define max-lazy-slots 8)
+(define max-lazy-ops 32)
+
+;; The Lazy-Array-Info of a, or #f if it's not a lazy array.
+(define (lazy-array-info a)
+  (and (array? a)
+       (not (specialized-array? a))
+       (let ((getter (array-getter a)))
+         (and (procedure/tag? getter)
+              (let ((tag (procedure-tag getter)))
+                (and (lazy-array-info? tag) tag))))))
+
+;;> Returns true iff \var{a} is a lazy array, from \scheme{array-lazy}
+;;> or arithmetic on lazy arrays, which hasn't been computed yet.
+(define (lazy-array? a)
+  (and (lazy-array-info a) #t))
+
+;; The storage class of the array x, or #f for a generalized array.
+(define (array-storage x)
+  (cond ((specialized-array? x) (array-storage-class x))
+        ((lazy-array-info x) => lazy-array-info-storage)
+        (else #f)))
+
+;; The storage class for the elements of the array or number x.
+(define (element-storage x)
+  (if (array? x)
+      (or (array-storage x) generic-storage-class)
+      (scalar-storage-class x)))
+
+(define (device-storage? storage)
+  (and storage
+       (or (eq? storage cuda-f32-storage-class)
+           (eq? storage cuda-f64-storage-class))))
+
+(define (lazy-arg-slots x)
+  (cond ((lazy-array-info x) => lazy-array-info-slots) (else 1)))
+(define (lazy-arg-ops x)
+  (cond ((lazy-array-info x) => lazy-array-info-ops) (else 0)))
+
+;; Returns a lazy array applying op to args, at least one of which is
+;; an array.
+(define (make-lazy-array op args)
+  (let* ((args (if (or (> (fold + 0 (map lazy-arg-slots args))
+                          max-lazy-slots)
+                       (> (fold + 1 (map lazy-arg-ops args)) max-lazy-ops))
+                   (map array-force args)
+                   args))
+         (arrays (filter array? args))
+         (domain (cond
+                  ((eq? op values)
+                   (array-domain (car args)))
+                  ((let ((domain (array-domain (car arrays))))
+                     (and (every (lambda (a) (equal? domain (array-domain a)))
+                                 (cdr arrays))
+                          (every zero? (interval-lower-bounds->list domain))
+                          domain)))
+                  (else
+                   (list-of-arrays->broadcast-domain arrays))))
+         (args (if (eq? op values)
+                   args
+                   (map (lambda (x)
+                          (if (and (array? x)
+                                   (not (equal? (array-domain x) domain)))
+                              (array-broadcast x domain)
+                              x))
+                        args)))
+         (info (make-lazy-array-info
+                op args domain
+                (widest-storage-class
+                 (if (eq? op expt) (list (car args)) args))
+                (fold + 0 (map lazy-arg-slots args))
+                (fold + 1 (map lazy-arg-ops args))
+                #f)))
+    (make-array domain (lazy-getter info))))
+
+;; Combines args with the binary op from the left, or applies the
+;; unary op (if any) to a single argument.
+(define (lazy-fold op args)
+  (cond
+   ((pair? (cdr args))
+    (fold (lambda (x acc) (make-lazy-array op (list acc x)))
+          (car args)
+          (cdr args)))
+   ((or (eq? op -) (eq? op /))
+    (make-lazy-array op args))
+   (else
+    (car args))))
+
+;;> Returns a lazy view of \var{a}, so that arithmetic with it
+;;> (\scheme{array+}, \scheme{array-exp} and the like) builds lazy
+;;> arrays to be computed together by \scheme{array-force}, rather
+;;> than computing each operation separately.  Returns \var{a} if it's
+;;> already lazy or a number.
+(define (array-lazy a)
+  (if (and (array? a) (not (lazy-array? a)))
+      (make-lazy-array values (list a))
+      a))
+
+;; 1 for positive x, otherwise 0, the derivative of rectification.
+(define (step x)
+  (if (<= x 0.) 0. 1.))
+
+;; The getter of a lazy array with the given info.  Numbers are
+;; folded into the procedure, leaving one or two arrays to read.
+(define (lazy-getter info)
+  (let* ((args (lazy-array-info-args info))
+         (f (lazy-array-info-op info))
+         (dim (interval-dimension (lazy-array-info-domain info))))
+    (define (unary f g)
+      (case dim
+        ((1) (lambda/tag info (i) (f (g i))))
+        ((2) (lambda/tag info (i j) (f (g i j))))
+        ((3) (lambda/tag info (i j k) (f (g i j k))))
+        (else (lambda/tag info multi-index (f (apply g multi-index))))))
+    (cond
+     ((null? (cdr args))
+      (unary f (array-getter (car args))))
+     ((not (array? (car args)))
+      (let ((x (car args)))
+        (unary (lambda (y) (f x y)) (array-getter (cadr args)))))
+     ((not (array? (cadr args)))
+      (let ((y (cadr args)))
+        (unary (if (and (eq? f expt) (eqv? y 2))
+                   (lambda (x) (* x x))
+                   (lambda (x) (f x y)))
+               (array-getter (car args)))))
+     (else
+      (let ((g (array-getter (car args)))
+            (h (array-getter (cadr args))))
+        (case dim
+          ((1) (lambda/tag info (i) (f (g i) (h i))))
+          ((2) (lambda/tag info (i j) (f (g i j) (h i j))))
+          ((3) (lambda/tag info (i j k) (f (g i j k) (h i j k))))
+          (else
+           (lambda/tag info multi-index
+             (f (apply g multi-index) (apply h multi-index))))))))))
+
+;; Rebuilds the lazy array a with leaf-proc applied to each array
+;; it's computed from, e.g. to transpose or broadcast it, or applies
+;; leaf-proc to a if it's not lazy.
+(define (lazy-rebuild a leaf-proc)
+  (let ((info (lazy-array-info a)))
+    (cond
+     ((not info) (if (array? a) (leaf-proc a) a))
+     ((lazy-array-info-result info) => leaf-proc)
+     (else
+      (make-lazy-array (lazy-array-info-op info)
+                       (map (lambda (x) (lazy-rebuild x leaf-proc))
+                            (lazy-array-info-args info)))))))
+
+;; The arrays the lazy array a is computed from.
+(define (lazy-leaves a)
+  (let ((info (lazy-array-info a)))
+    (cond
+     ((not info) (if (array? a) (list a) '()))
+     ((lazy-array-info-result info) => list)
+     (else (append-map lazy-leaves (lazy-array-info-args info))))))
+
+;; True iff the lazy array b reads the memory of the specialized
+;; array a through some other view, so can't be computed while
+;; storing into a.
+(define (lazy-aliases? b a)
+  (and (lazy-array? b)
+       (specialized-array? a)
+       (let ((body (array-body a)))
+         (any (lambda (leaf)
+                (and (not (eq? leaf a))
+                     (specialized-array? leaf)
+                     (eq? body (array-body leaf))))
+              (lazy-leaves b)))))
+
+;; Computes the lazy array b into new storage, even if it's just a
+;; view of another array.
+(define (lazy-force-copy b)
+  (let ((info (lazy-array-info b)))
+    (if (eq? values (lazy-array-info-op info))
+        (let ((x (car (lazy-array-info-args info))))
+          (if (device-storage? (lazy-array-info-storage info))
+              (cuda-map "x0" (array-force x))
+              (array-copy x (lazy-array-info-storage info))))
+        (array-force b))))
+
+;;> Returns the expression \var{a} is computed from if it's a lazy
+;;> array, as a list of the procedure applied (e.g. \scheme{+}, or
+;;> \scheme{values} for a lazy view) and its arguments, which are
+;;> arrays, numbers or further expressions, otherwise returns \var{a}.
+(define (lazy-array-expression a)
+  (let ((info (lazy-array-info a)))
+    (cond
+     ((not info) a)
+     ((lazy-array-info-result info))
+     (else (cons (lazy-array-info-op info)
+                 (map lazy-array-expression (lazy-array-info-args info)))))))
+
+;; The C++ expression for op applied to the expressions xs for args.
+(define (lazy-device-expr op xs args)
+  (define (x) (car xs))
+  (define (y) (cadr xs))
+  (define (infix o) (string-append "(" (x) " " o " " (y) ")"))
+  (define (call fn . ls)
+    (string-append fn "(" (x) (if (pair? ls) (string-append ", " (y)) "") ")"))
+  (cond
+   ((eq? op values) (x))
+   ((eq? op +) (infix "+"))
+   ((eq? op -) (if (null? (cdr xs)) (string-append "(-" (x) ")") (infix "-")))
+   ((eq? op *) (infix "*"))
+   ((eq? op /)
+    (if (null? (cdr xs)) (string-append "((T)1 / " (x) ")") (infix "/")))
+   ((eq? op min) (call "fmin" #t))
+   ((eq? op max) (call "fmax" #t))
+   ((eq? op exp) (call "exp"))
+   ((eq? op log) (call "log"))
+   ((eq? op step) (string-append "(" (x) " > 0 ? (T)1 : (T)0)"))
+   ((eq? op expt)
+    (case (cadr args)
+      ((1) (x))
+      ((2) (string-append "(" (x) " * " (x) ")"))
+      ((-1) (string-append "((T)1 / " (x) ")"))
+      ((.5) (call "sqrt"))
+      (else (call "pow" #t))))
+   (else (error "unknown lazy op" op))))
+
+;; Renders the arrays and numbers xs, lazy or not, as C++ expressions
+;; over kernel operands x0 ..., returning the list of expressions and
+;; the list of operands, which are the specialized arrays they read
+;; (each once) and numbers.  Lazy arrays already computed use their
+;; result, and other generalized arrays are copied to the host first.
+(define (lazy-render xs)
+  (let ((slots '())
+        (n 0)
+        (host-storage (if (eq? (widest-storage-class xs) cuda-f64-storage-class)
+                          f64-storage-class
+                          f32-storage-class)))
+    (define (slot! x)
+      (cond
+       ((and (array? x) (assq x slots)) => cdr)
+       (else
+        (let ((name (string-append "x" (number->string n))))
+          (set! slots (cons (cons x name) slots))
+          (set! n (+ n 1))
+          name))))
+    (define (render x)
+      (let ((info (lazy-array-info x)))
+        (cond
+         ((and info (lazy-array-info-result info)) => slot!)
+         (info
+          (let ((args (lazy-array-info-args info)))
+            (lazy-device-expr (lazy-array-info-op info) (map render args) args)))
+         ((and (array? x) (not (specialized-array? x)))
+          (slot! (array-copy x host-storage)))
+         (else
+          (slot! x)))))
+    (let ((exprs (map render xs)))
+      (if (and (> n max-kernel-operands) (any lazy-array? xs))
+          (lazy-render (map array-force xs))
+          (values exprs (reverse (map car slots)))))))
+
+;; The most operands a kernel takes.
+(define max-kernel-operands 8)
+
+;;> Returns \var{a} computed into a specialized array if it's lazy,
+;;> in the widest storage class of the arrays it's computed from (on
+;;> the device if any of them are), otherwise returns \var{a}.  The
+;;> result is remembered, so forcing it again doesn't recompute it.
+(define (array-force a)
+  (let ((info (lazy-array-info a)))
+    (cond
+     ((not info) a)
+     ((lazy-array-info-result info))
+     (else
+      (let ((res (lazy-compute a info)))
+        (lazy-array-info-result-set! info res)
+        res)))))
+
+(define (lazy-compute a info)
+  (cond
+   ((eq? values (lazy-array-info-op info))
+    (let ((x (car (lazy-array-info-args info))))
+      (if (specialized-array? x) x (array-copy x (lazy-array-info-storage info)))))
+   ((device-storage? (lazy-array-info-storage info))
+    (call-with-values (lambda () (lazy-render (list a)))
+      (lambda (exprs args)
+        (apply cuda-map (car exprs) args))))
+   (else
+    (array-copy a (lazy-array-info-storage info)))))
+
+;; Reduces the device (or lazy device) arrays and numbers xs with the
+;; C++ expression (make-expr x ...) of their expressions.
+(define (device-reduce kind make-expr . xs)
+  (call-with-values (lambda () (lazy-render xs))
+    (lambda (exprs args)
+      (apply cuda-reduce kind (apply make-expr exprs) args))))
+
+(define (device-reduce-axis kind axis a)
+  (call-with-values (lambda () (lazy-render (list a)))
+    (lambda (exprs args)
+      (apply cuda-reduce-axis kind (car exprs) axis args))))
+
 ;; On the device, apply a C++ expression of x0 ... combining the
 ;; arguments with the infix op, n-ary (unary for a single argument),
-;; at most 4 at a time.
+;; at most 8 at a time.
 (define (device-infix op unary args)
   (define (expr n)
     (let lp ((i 1) (res "x0"))
@@ -684,10 +1018,10 @@
               (string-append res " " op " x" (number->string i))))))
   (cond
    ((null? (cdr args)) (cuda-map unary (car args)))
-   ((<= (length args) 4) (apply cuda-map (expr (length args)) args))
+   ((<= (length args) 8) (apply cuda-map (expr (length args)) args))
    (else (device-infix op unary
-                       (cons (apply cuda-map (expr 4) (take args 4))
-                             (drop args 4))))))
+                       (cons (apply cuda-map (expr 8) (take args 8))
+                             (drop args 8))))))
 
 ;; As device-infix for a binary function such as fmax.
 (define (device-fold fn args)
@@ -705,6 +1039,7 @@
 
 (define (array+ . arrays)
   (cond
+   ((any lazy-array? arrays) (lazy-fold + arrays))
    ((any cuda-array? arrays) (device-infix "+" "x0" arrays))
    ((any array? arrays)
       (let ((dest (list-of-arrays->broadcast-dest arrays)))
@@ -713,6 +1048,7 @@
    (else (apply + arrays))))
 (define (array- . arrays)
   (cond
+   ((any lazy-array? arrays) (lazy-fold - arrays))
    ((any cuda-array? arrays) (device-infix "-" "-x0" arrays))
    ((any array? arrays)
       (let ((dest (list-of-arrays->broadcast-dest arrays)))
@@ -726,6 +1062,7 @@
    (else (apply - arrays))))
 (define (array* . arrays)
   (cond
+   ((any lazy-array? arrays) (lazy-fold * arrays))
    ((any cuda-array? arrays) (device-infix "*" "x0" arrays))
    ((any array? arrays)
       (let ((dest (list-of-arrays->broadcast-dest arrays)))
@@ -735,6 +1072,7 @@
    (else (apply * arrays))))
 (define (array/ . arrays)
   (cond
+   ((any lazy-array? arrays) (lazy-fold / arrays))
    ((any cuda-array? arrays) (device-infix "/" "(T)1 / x0" arrays))
    ((any array? arrays)
       (let ((dest (list-of-arrays->broadcast-dest arrays)))
@@ -753,6 +1091,7 @@
 
 (define (array-min . arrays)
   (cond
+   ((any lazy-array? arrays) (lazy-fold min arrays))
    ((any cuda-array? arrays) (device-fold "fmin" arrays))
    ((any array? arrays)
     (let ((dest (list-of-arrays->broadcast-dest arrays)))
@@ -762,6 +1101,7 @@
    (else (apply min arrays))))
 (define (array-max . arrays)
   (cond
+   ((any lazy-array? arrays) (lazy-fold max arrays))
    ((any cuda-array? arrays) (device-fold "fmax" arrays))
    ((any array? arrays)
     (let ((dest (list-of-arrays->broadcast-dest arrays)))
@@ -777,9 +1117,10 @@
 ;;> rest, the derivative of \scheme{array-rectify}.
 (define (array-step array)
   (cond
+   ((lazy-array? array) (make-lazy-array step (list array)))
    ((cuda-array? array) (cuda-map "x0 > 0 ? (T)1 : (T)0" array))
-   ((array? array) (array-map (lambda (x) (if (<= x 0.) 0. 1.)) array))
-   (else (if (<= array 0.) 0. 1.))))
+   ((array? array) (array-map step array))
+   (else (step array))))
 
 ;; General mapping.
 
@@ -813,11 +1154,15 @@
   (if (array? a) (array-map proc a) (proc a)))
 
 (define (array-exp a)
-  (if (cuda-array? a) (cuda-map "exp(x0)" a) (array-map-elements exp a)))
+  (cond ((lazy-array? a) (make-lazy-array exp (list a)))
+        ((cuda-array? a) (cuda-map "exp(x0)" a))
+        (else (array-map-elements exp a))))
 (define (array-exp! a)
   (if (cuda-array? a) (cuda-map! "exp(x0)" a a) (array-map-elements! exp a)))
 (define (array-log a)
-  (if (cuda-array? a) (cuda-map "log(x0)" a) (array-map-elements log a)))
+  (cond ((lazy-array? a) (make-lazy-array log (list a)))
+        ((cuda-array? a) (cuda-map "log(x0)" a))
+        (else (array-map-elements log a))))
 (define (array-log! a)
   (if (cuda-array? a) (cuda-map! "log(x0)" a a) (array-map-elements! log a)))
 
@@ -830,9 +1175,9 @@
         (else "pow(x0, x1)")))
 
 (define (array-expt a x)
-  (if (cuda-array? a)
-      (cuda-map (device-expt-expr x) a x)
-      (array-map-elements (lambda (y) (expt y x)) a)))
+  (cond ((lazy-array? a) (make-lazy-array expt (list a x)))
+        ((cuda-array? a) (cuda-map (device-expt-expr x) a x))
+        (else (array-map-elements (lambda (y) (expt y x)) a))))
 (define (array-expt! a x)
   (if (cuda-array? a)
       (cuda-map! (device-expt-expr x) a a x)
@@ -852,14 +1197,15 @@
 ;;> Returns the sum of all elements in array \var{a}.  Not a norm
 ;;> because it can yield negative results.
 (define (array-sum a)
-  (cond ((cuda-array? a) (cuda-reduce 'sum "x0" a))
+  (cond ((device-array? a) (device-reduce 'sum (lambda (x) x) a))
         ((array? a) (array-fold-left + 0 a))
         (else a)))
 
 ;;> Returns the sum of the absolute values of all elements in array
 ;;> \var{a}.  Aka the L1-norm, taxicab norm, or Manhattan norm.
 (define (array-1norm a)
-  (cond ((cuda-array? a) (cuda-reduce 'sum "fabs(x0)" a))
+  (cond ((device-array? a)
+         (device-reduce 'sum (lambda (x) (string-append "fabs(" x ")")) a))
         ((array? a) (array-fold-left (lambda (acc x) (+ (abs x) acc)) 0 a))
         (else a)))
 
@@ -873,7 +1219,10 @@
 ;;> generalized form of the above.
 (define (array-norm a p)
   (expt (cond
-         ((cuda-array? a) (cuda-reduce 'sum "pow(fabs(x0), x1)" a p))
+         ((device-array? a)
+          (device-reduce 'sum
+                         (lambda (x p) (string-append "pow(fabs(" x "), " p ")"))
+                         a p))
          ((array? a)
           (array-fold-left (lambda (acc x) (+ (expt (abs x) p) acc)) 0 a))
          (else (expt (abs a) p)))
@@ -882,13 +1231,14 @@
 ;;> Returns the maximum absolute value of all elements in array
 ;;> \var{a}.  Aka the max norm or infinity norm.
 (define (array-inf-norm a)
-  (cond ((cuda-array? a) (cuda-reduce 'max "fabs(x0)" a))
+  (cond ((device-array? a)
+         (device-reduce 'max (lambda (x) (string-append "fabs(" x ")")) a))
         ((array? a) (array-fold-left (lambda (acc x) (max (abs x) acc)) 0 a))
         (else a)))
 
 (define (array-dot a b)
-  (if (or (cuda-array? a) (cuda-array? b))
-      (cuda-reduce 'sum "x0 * x1" a b)
+  (if (or (device-array? a) (device-array? b))
+      (device-reduce 'sum (lambda (x y) (string-append x " * " y)) a b)
       (host-array-dot a b)))
 
 (define array-max-norm array-inf-norm)
@@ -993,14 +1343,12 @@
 (define (array-sum-axis a . o)
   (let* ((axis (if (pair? o) (car o) (- (array-dimension a) 1)))
          (width (interval-width (array-domain a) axis))
-         (storage (if (specialized-array? a)
-                      (array-storage-class a)
-                      generic-storage-class)))
+         (storage (element-storage a)))
     (cond
      ((< (array-dimension a) 2)
       (array-sum a))
-     ((cuda-array? a)
-      (cuda-reduce-axis 'sum "x0" axis a))
+     ((device-array? a)
+      (device-reduce-axis 'sum axis a))
      ((> (array-dimension a) 2)
       (error "array-sum-axis not yet supported on higher dimensions" a))
      ((= axis 1)
@@ -1025,13 +1373,11 @@
                        widths
                        (list->vector (iota (vector-length widths))))))
          (los (interval-lower-bounds->list domain))
-         (storage (if (specialized-array? a)
-                      (array-storage-class a)
-                      generic-storage-class)))
+         (storage (element-storage a)))
     (assert (positive? width))
     (cond
-     ((cuda-array? a)
-      (cuda-reduce-axis 'max "x0" axis a))
+     ((device-array? a)
+      (device-reduce-axis 'max axis a))
      ((and (= 2 (array-dimension a)) (= axis 1))
       (let ((lo0 (interval-lower-bound domain 0)))
         (array-copy
@@ -1170,6 +1516,8 @@
                   (open-output-string))))
     (let lp ((x x))
       (cond
+       ((lazy-array? x)
+        (lp (array-force x)))
        ((cuda-array? x)
         (lp (cuda->array x)))
        ((array? x)

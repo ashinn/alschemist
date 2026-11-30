@@ -50,7 +50,9 @@
    ((equal? (array-domain v) domain)
     v)
    (else
-    (let ((v (if (specialized-array? v) v (array-copy v))))
+    (let ((v (cond ((specialized-array? v) v)
+                   ((lazy-array? v) (array-force v))
+                   (else (array-copy v)))))
       (dbg "unbroadcast: " v " => " domain)
       (cond
        ((and (= 1 (interval-dimension domain))
@@ -81,11 +83,22 @@
 ;; the arrays it was computed from.  Within a single operation lazy
 ;; arrays still compose, and are only copied here at the end.
 (define (dual-materialize value . sources)
-  (if (and (array? value) (not (specialized-array? value)))
-      (array-copy value
-                  (widest-storage-class
-                   (filter specialized-array? (map dual-value sources))))
-      value))
+  (cond
+   ((lazy-array? value)
+    (array-force value))
+   ((and (array? value) (not (specialized-array? value)))
+    (array-copy value
+                (widest-storage-class
+                 (filter specialized-array? (map dual-value sources)))))
+   (else
+    value)))
+
+;; The gradients of elementwise operations are computed lazily, to be
+;; combined with the incoming gradient in a single pass when forced,
+;; unless they're arrays of duals.
+(define (lazy-value d)
+  (let ((v (dual-value d)))
+    (if (array-of-dual? v) v (array-lazy v))))
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
@@ -172,7 +185,7 @@
       (dbg/trace "inc! " (dual-format-label d #t) " = " current-grad " + " v)
       (cond
        (current-grad
-        (gradients-set! grads d (array+ current-grad v)))
+        (gradients-set! grads d (array+ (array-lazy current-grad) v)))
        (else
         (gradients-set! grads d v)
         (gradients-push! grads d))))))
@@ -187,8 +200,8 @@
           ((dual-link d) d grads)
           (lp))))
     (if (dual? wrt)
-        (gradients-ref grads wrt)
-        (map (lambda (d) (gradients-ref grads d)) wrt))))
+        (array-force (gradients-ref grads wrt))
+        (map (lambda (d) (array-force (gradients-ref grads d))) wrt))))
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
@@ -229,7 +242,7 @@
     ;; TODO: non-constant exponent
     (lambda (self grads)
       (let* ((grad (gradients-ref grads self))
-             (delta (* (** (dual-value a) (- (dual-value b) 1))
+             (delta (* (** (lazy-value a) (- (dual-value b) 1))
                        (dual-value b)
                        grad)))
         (gradients-inc! grads a delta)))))
@@ -240,13 +253,13 @@
 (define-dual-op (dual-exp a) array-exp e^
   (lambda (self grads)
     (let* ((grad (gradients-ref grads self))
-           (delta (array* (e^ (dual-value a)) grad)))
+           (delta (array* (e^ (lazy-value a)) grad)))
       (gradients-inc! grads a delta))))
 
 (define-dual-op (dual-log a) array-log ln
   (lambda (self grads)
     (let* ((grad (gradients-ref grads self))
-           (delta (array* (array/ (dual-value a)) grad)))
+           (delta (array* (array/ (lazy-value a)) grad)))
       (gradients-inc! grads a delta))))
 
 (define (array-tanh a)
@@ -261,19 +274,19 @@
      (lambda (self grads)
        (let* ((grad (gradients-ref grads self))
               (delta (if (array? value)
-                         (array* (array- 1.0 (array-square value)) grad)
+                         (array* (array- 1.0 (array-square (array-lazy value)))
+                                 grad)
                          (array* (- 1.0 (square value)) grad))))
          (gradients-inc! grads a delta)))
      (dual-op-label "tanh" a))))
 
 (define (dual-rectify a)
-  (let ((res (array-rectify (dual-value a)))
-        (non-zeros (array-step (dual-value a))))
+  (let ((res (array-rectify (dual-value a))))
     (dual
      res
      (lambda (self grads)
        (let* ((grad (gradients-ref grads self))
-              (rectified-grad (array-mul-elements non-zeros grad)))
+              (rectified-grad (array* (array-step (lazy-value a)) grad)))
          (gradients-inc! grads a rectified-grad)))
      (dual-op-label "rectify" a))))
 
@@ -363,8 +376,9 @@
                      generic-storage-class)))
     (dual (specialized-array-reshape (dual-value a) domain)
           (lambda (self grads)
-            (let* ((reshaped-grad (array+ (zeros domain storage)
-                                          (gradients-ref grads self)))
+            (let* ((reshaped-grad (array-force
+                                   (array+ (zeros domain storage)
+                                           (gradients-ref grads self))))
                    (grad (specialized-array-reshape reshaped-grad
                                                     (array-domain (dual-value a))
                                                     #t)))

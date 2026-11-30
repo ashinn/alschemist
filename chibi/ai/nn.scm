@@ -77,19 +77,20 @@
                            (gradient loss deflated-weights))
                       (+ revs 1)))))))))
 
-;; Each update is computed with whole-array operations, which run on
-;; the device for device arrays, then copied once into the weight's
-;; storage, so the weights and optimizer state keep the storage they
-;; started with (e.g. f32) rather than the generic storage that host
-;; array operations can produce.
+;; Each update applies proc to lazy views of the arrays, so the array
+;; operations in it are computed together in a single pass (or kernel
+;; on the device), then copied into the weight's storage if needed, so
+;; the weights and optimizer state keep the storage they started with
+;; (e.g. f32).
 (define (update-map like proc . args)
   (let ((like (dual-value like))
-        (res (apply proc (map dual-value args))))
+        (res (array-force
+              (apply proc (map (lambda (x) (array-lazy (dual-value x)))
+                               args)))))
     (if (and (specialized-array? like)
-             (not (device-array? like))
-             (not (and (specialized-array? res)
-                       (eq? (array-storage-class res)
-                            (array-storage-class like)))))
+             (array? res)
+             (not (eq? (array-storage-class res)
+                       (array-storage-class like))))
         (array-copy res (array-storage-class like))
         res)))
 

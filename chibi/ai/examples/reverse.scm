@@ -74,8 +74,8 @@
 ;; reach 100% test accuracy, but .05 or .2 for 150 iterations don't.
 ;; With a CUDA device the training data and weights are copied to it
 ;; once, trained there and copied back, taking about 10 seconds on a
-;; GTX 1660, otherwise (or given --host) on the host in about 2
-;; minutes.
+;; GTX 1660, otherwise (or given --host) on the host in about a
+;; minute.
 (define (main args)
   (let* ((cuda? (and (cuda-available?) (not (member "--host" args))))
          (->device (if cuda? array->cuda (lambda (a) a)))

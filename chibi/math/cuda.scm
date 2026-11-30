@@ -239,20 +239,20 @@
 ;; Kernels
 
 ;; The kernels are generated from an elementwise C++ expression over
-;; the arguments x0 ... x3, all of the computation type T (double if
+;; the arguments x0 ... x7, all of the computation type T (double if
 ;; any array involved is, otherwise float), compiled with NVRTC on
 ;; first use and cached.  Each kernel takes a Params struct laid out
 ;; as cuda_params in cuda.stub.
 
 (define max-dims 4)
-(define max-args 4)
+(define max-args 8)
 
 (define kernel-prelude
   (string-append
    "struct Arg { const void *p; long long off; long long stride[4];"
    " double value; };\n"
    "struct Params { long long n; long long ndim; long long width[4];"
-   " Arg out; Arg a[4]; long long len; long long rstride[4]; };\n"
+   " Arg out; Arg a[8]; long long len; long long rstride[8]; };\n"
    "#define INF __longlong_as_double(0x7ff0000000000000LL)\n"))
 
 (define reductions
@@ -410,7 +410,7 @@
             (error "too many dimensions for a CUDA kernel" widths))
         (let ((n (fold * 1 ws)))
           (when (or (positive? n) (eq? kind 'reduce))
-            (let* ((ints (make-s64vector 36 0))
+            (let* ((ints (make-s64vector (+ 12 (* 6 max-args)) 0))
                    (scalars (make-f64vector max-args 0.))
                    (j 0)
                    (put! (lambda (x) (s64vector-set! ints j x) (set! j (+ j 1)))))
@@ -541,7 +541,7 @@
 ;;> Stores into each element of the device array \var{out} the value
 ;;> of the CUDA C++ expression \var{expr} applied to the
 ;;> corresponding elements of \var{args}, which are referred to as
-;;> \code{x0} to \code{x3} in \var{expr}, of type \code{T}.  The
+;;> \code{x0} to \code{x7} in \var{expr}, of type \code{T}.  The
 ;;> \var{args} are arrays, broadcast to \var{out}, or real numbers.
 ;;> Host arrays are copied to the device first.  For example,
 ;;> \scheme{(cuda-map! "x0 * x1 + 1" out a 2)} computes 2a + 1.

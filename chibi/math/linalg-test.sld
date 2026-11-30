@@ -356,6 +356,93 @@
           (pretty-print-array (tensor '(((0 1) (2 3))
                                         ((4 5) (6 7))))
                               #f))
+      (test-group "lazy"
+        (let* ((a (tensor '((1. -2. 3.) (-4. 5. -6.)) f32-storage-class))
+               (b (tensor '((.5 2. 1.) (4. -1. 2.)) f32-storage-class))
+               (row (tensor '(10. 20. 30.) f32-storage-class))
+               (la (array-lazy a))
+               (lb (array-lazy b))
+               ;; the same expressions computed eagerly
+               (exprs
+                (list
+                 (lambda (a b) (array+ a b 1.))
+                 (lambda (a b) (array- a))
+                 (lambda (a b) (array- 2. a b))
+                 (lambda (a b) (array* a (array+ b 1.) .5))
+                 (lambda (a b) (array/ a b))
+                 (lambda (a b) (array/ b))
+                 (lambda (a b) (array-max 0. (array-min a b)))
+                 (lambda (a b) (array-exp (array* a .1)))
+                 (lambda (a b) (array-log (array-square b)))
+                 (lambda (a b) (array-sqrt (array-square a)))
+                 (lambda (a b) (array-expt (array+ b 2.) 3))
+                 (lambda (a b) (array-step a))
+                 (lambda (a b) (array-rectify (array+ a row)))
+                 (lambda (a b) (array+ row a)))))
+          ;; arithmetic on non-lazy arrays is unchanged
+          (test-assert (specialized-array? (array+ a b)))
+          (test-assert (not (lazy-array? a)))
+          (test-assert (lazy-array? la))
+          (test-assert (eq? la (array-lazy la)))
+          (test 2. (array-lazy 2.))
+          (test-assert (lazy-array? (array* 2 (array+ la b))))
+          (test-assert (lazy-array? (array-exp la)))
+          (test-assert
+              (let ((e (lazy-array-expression (array+ la 1))))
+                (and (eq? + (car e))
+                     (eq? values (car (cadr e)))
+                     (eq? a (cadr (cadr e)))
+                     (eqv? 1 (car (cddr e))))))
+          (for-each
+           (lambda (f)
+             (let* ((eager (f a b))
+                    (expected (array-copy eager f64-storage-class))
+                    (res (f la lb)))
+               (test-assert (lazy-array? res))
+               (test-array expected res)
+               (test-array expected (array-force res))
+               ;; the storage eager arithmetic would use, or that of
+               ;; the arrays if it's lazy (e.g. from array-map)
+               (test-assert
+                (eq? (if (specialized-array? eager)
+                         (array-storage-class eager)
+                         f32-storage-class)
+                     (array-storage-class (array-force res))))))
+           exprs)
+          (let ((res (array+ la lb)))
+            (test-assert (eq? (array-force res) (array-force res))))
+          ;; exact numbers widen the storage as for eager arithmetic
+          (test-assert (eq? (array-storage-class (array+ a 1))
+                            (array-storage-class (array-force (array+ la 1)))))
+          ;; consumers compute lazy arrays
+          (test 0. (array-sum (array- la a)))
+          (test 3. (array-sum (array+ la 1)))
+          (test (array-dot a b) (array-dot la b))
+          (test (array-inf-norm (array* a 2)) (array-inf-norm (array* la 2)))
+          (test-array (array-mul (array+ a 1) (array-transpose b))
+            (array-mul (array+ la 1) (array-transpose lb)))
+          (test-array (array-sum-axis (array* a 2) 1) (array-sum-axis (array* la 2) 1))
+          (test-array (array-max-axis (array* a -1) 1) (array-max-axis (array* la -1) 1))
+          (test (write-array (array+ a 1) #f) (write-array (array+ la 1) #f))
+          ;; views of lazy arrays stay lazy
+          (test-assert (lazy-array? (array-transpose (array+ la 1))))
+          (test-array (array-transpose (array+ a 1)) (array-transpose (array+ la 1)))
+          (test-array (array-broadcast (array+ row 1) (array-domain a))
+            (array-broadcast (array+ (array-lazy row) 1) (array-domain a)))
+          ;; in-place operations with lazy arguments
+          (let ((c (array-copy a)))
+            (array+! c (array* lb 2))
+            (test-array (array+ a (array* b 2)) (values c)))
+          ;; reading the destination through another view
+          (let* ((m (tensor '((1. 2.) (3. 4.)) f32-storage-class))
+                 (expected (array+ m (array-transpose m))))
+            (array+! m (array-transpose (array-lazy m)))
+            (test-array expected (values m)))
+          ;; long expressions are computed in parts
+          (let lp ((i 0) (x la) (y a))
+            (if (< i 40)
+                (lp (+ i 1) (array+ (array* x .5) 1) (array+ (array* y .5) 1))
+                (test-array y (values x))))))
       (test-end))))
 
 ;; Local Variables:

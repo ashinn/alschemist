@@ -447,7 +447,7 @@ static cuda_kernel *cuda_compile(const char *src, const char *name) {
  * dimensional domain of the given widths, and reductions also over
  * len elements with stride rstride[i] in operand i. */
 #define CUDA_MAX_DIMS 4
-#define CUDA_MAX_ARGS 4
+#define CUDA_MAX_ARGS 8
 typedef struct {
   const void *p;
   long long off;
@@ -470,7 +470,8 @@ typedef struct {
  * arguments their rstride, and values the scalar arguments. */
 static int cuda_launch(cuda_kernel *k, int blocks, int threads,
                        cuda_buffer *out, cuda_buffer *a0, cuda_buffer *a1,
-                       cuda_buffer *a2, cuda_buffer *a3,
+                       cuda_buffer *a2, cuda_buffer *a3, cuda_buffer *a4,
+                       cuda_buffer *a5, cuda_buffer *a6, cuda_buffer *a7,
                        int64_t *ints, double *values) {
   cuda_params P;
   cuda_buffer *args[CUDA_MAX_ARGS];
@@ -478,6 +479,7 @@ static int cuda_launch(cuda_kernel *k, int blocks, int threads,
   int i, d, j = 0;
   CUresult r;
   args[0] = a0; args[1] = a1; args[2] = a2; args[3] = a3;
+  args[4] = a4; args[5] = a5; args[6] = a6; args[7] = a7;
   memset(&P, 0, sizeof(P));
   P.n = ints[j++];
   P.ndim = ints[j++];
@@ -578,6 +580,8 @@ CUDA_DEFINE_DEVICE_GEMM(cuda_device_dgemm, double, cublasDgemm)
 (define-c string (%cuda-log "cuda_log_get") ())
 (define-c int (%cuda-launch "cuda_launch")
   (cuda_kernel int int cuda_buffer
+   (maybe-null cuda_buffer) (maybe-null cuda_buffer)
+   (maybe-null cuda_buffer) (maybe-null cuda_buffer)
    (maybe-null cuda_buffer) (maybe-null cuda_buffer)
    (maybe-null cuda_buffer) (maybe-null cuda_buffer)
    s64vector f64vector))
